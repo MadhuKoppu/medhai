@@ -39,9 +39,25 @@ MedhAI uses a modern dark interface with sidebar navigation (switch pages with *
 | **AI & Settings** | Select AI providers/models, configure API keys and SMTP accounts, edit signatures, and customize AI instructions (**Ctrl+S** saves) |
 | **History & Follow-ups** | Search locally saved applications, revisit job descriptions, and send follow-up messages in existing email threads |
 
-**Screenshot placeholder:** Add your own screenshot at `assets/app-screenshot.png`, then uncomment the following line:
+### 📸 Screenshots
 
-<!-- ![MedhAI desktop application](assets/app-screenshot.png) -->
+> All screenshots use demo data only. No real accounts, keys, or applications are shown.
+
+**Applications:** paste job descriptions for contract and full-time roles, generate drafts, and follow each step in the live log, including the resume edits.
+
+![Applications page with job descriptions and live log](assets/1_applications.png)
+
+**AI & Settings:** choose an AI provider and model, configure SMTP email delivery, and connect sender accounts.
+
+![AI & Settings page with provider, email delivery, and sender accounts](assets/2_ai_settings.png)
+
+**Signatures & AI instructions:** edit the signature for each workflow, and the prompts used by the email writer and resume tailor.
+
+![Signatures and editable AI instructions](assets/3_ai_instructions.png)
+
+**History & Follow-ups:** search past applications, view the saved job description, and send a follow-up in the original email thread.
+
+![History & Follow-ups page](assets/4_history_followups.png)
 
 ## 🔥 Key features
 
@@ -213,6 +229,7 @@ The app treats the two sections as separate job descriptions. Actual output depe
 
 ```text
 medhai/
+├── assets/             # README screenshots (demo data only)
 ├── medhai.py       # Desktop UI, AI adapters, tailoring, SMTP, history
 ├── requirements.txt    # Python dependencies
 ├── .gitignore          # Excludes private data and generated files
@@ -244,7 +261,8 @@ The hosted AI integrations use HTTP requests through Python's standard library; 
 - [ ] Add a structured before/after resume diff with approval per edit
 - [ ] Validate AI-generated claims against source resume evidence
 - [ ] Improve provider/model compatibility detection
-- [ ] Add an anonymized screenshot and short demo GIF
+- [x] Add anonymized screenshots
+- [ ] Add a short demo GIF
 - [ ] Package desktop executables for Windows/macOS/Linux
 - [ ] Modularize the single-file application into UI, AI, resume, email, and storage packages
 
