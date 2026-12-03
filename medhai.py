@@ -6,8 +6,8 @@ batch application workflows, and follow-up tracking (C2C & W2/Full-Time).
 
 Supported AI Providers & Models (Zero Extra SDK Packages Required):
 1. Google Gemini:
-   gemini-3.8-flash, gemini-3.8-flash-lite, gemini-3-flash-preview, gemini-2.5-flash,
-   gemini-2.5-flash-lite, gemini-2.5-pro, gemini-2.0-flash, gemini-2.0-flash-lite
+   gemini-3.8-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-flash-lite-latest,
+   gemini-3-flash-preview, gemini-3.5-flash, gemini-flash-latest
 2. OpenAI (ChatGPT):
    gpt-4.1-mini, gpt-4.1, gpt-4.1-nano, gpt-4o-mini, gpt-4o, o4-mini, o3-mini, gpt-4-turbo
 3. Anthropic (Claude):
@@ -37,7 +37,7 @@ All Core Features Preserved:
 - Hard Lock on Years of Experience, Job Roles, Clients & Dates (Zero Hallucination)
 - 80%+ JD Skill & Technical Point Tailoring with OpenXML Format-Cloned Bullet Insertion
 - Multi-Gmail / Multi-SMTP Support (Gmail, Outlook/Office365, Yahoo, iCloud, Zoho, Custom)
-- Multi-Folder Local CSV Discovery, Sync & 1-Click Threaded Follow-Ups in Tab 3
+- Multi-Folder Local CSV Discovery, Sync & 1-Click Threaded Follow-Ups
 
 Setup Requirements (run in your terminal):
     pip install pypdf python-docx
@@ -49,10 +49,13 @@ from datetime import datetime
 from email.message import EmailMessage
 from email.utils import make_msgid
 import html
+import io
 import json
 import mimetypes
 import os
 from pathlib import Path
+import queue
+from concurrent.futures import ThreadPoolExecutor
 import re
 import shutil
 import smtplib
@@ -62,7 +65,7 @@ import tempfile
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, ttk
 import urllib.error
 import urllib.request
 
@@ -105,14 +108,15 @@ AI_PROVIDERS = {
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
         "default_model": "gemini-3.8-flash",
         "models": [
+            # Fast, reliable "lite" models come right after the default so failover is quick.
+            # (gemini-2.x models are retired for new keys and only ever returned 404.)
             "gemini-3.8-flash",
-            "gemini-3.8-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-flash-lite-latest",
             "gemini-3-flash-preview",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.5-pro",
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-flash-latest",
         ],
     },
     "OpenAI (ChatGPT)": {
@@ -267,6 +271,9 @@ _RESUME_CACHE: dict[tuple[str, float], tuple[str, str]] = {}
 _DISCOVERED_MODELS_CACHE: dict[str, list[str]] = {}
 _WORKING_PROVIDER_MODEL: dict[str, str] = {}
 _WORKING_SMTP_STRATEGY: dict[str, tuple[int, str, bool]] = {}
+# (provider, model) -> perf_counter() time until which the model is skipped (overloaded / retired)
+_MODEL_COOLDOWN_UNTIL: dict[tuple[str, str], float] = {}
+_MODEL_COOLDOWN_LOCK = threading.Lock()
 
 DEFAULT_C2C_SIGNATURE = (
     "Best regards,\n"
@@ -427,6 +434,8 @@ DEFAULT_CONFIG = {
     "dry_run": False,
     "review_before_send": False,
     "duplicate_guard": True,
+    # Security: only retry SMTP without TLS certificate verification when explicitly enabled
+    "allow_insecure_smtp_tls": False,
 }
 
 
@@ -730,13 +739,11 @@ def _read_single_csv_file(csv_path: Path) -> list[dict]:
     if not raw_text.strip():
         return []
 
-    lines = [line for line in raw_text.splitlines() if line.strip()]
-    if not lines:
-        return []
-
     rows = []
     try:
-        reader = csv.reader(lines)
+        # Parse the raw text directly (not pre-split lines) so multi-line quoted
+        # fields such as `jd_text` keep their blank lines / paragraph breaks.
+        reader = csv.reader(io.StringIO(raw_text, newline=""))
         all_raw_rows = list(reader)
         if not all_raw_rows:
             return []
@@ -798,7 +805,7 @@ def _read_single_csv_file(csv_path: Path) -> list[dict]:
 
 
 def get_active_csv_path(config: dict | None = None) -> Path:
-    """Return the active CSV path used for displaying/opening in Tab 3."""
+    """Return the active CSV path used for displaying/opening in History."""
     cfg = config or load_config()
     custom_p = (cfg.get("custom_csv_path") or "").strip()
     if custom_p:
@@ -822,11 +829,28 @@ def _default_sender_for_emp_type(emp_type: str, config: dict) -> str:
     return c2c_em or w2_em or (extras[0] if extras else "")
 
 
-def load_sent_history(config: dict | None = None) -> list[dict]:
+# Merged history kept in memory after the first disk scan, so sending an email no longer
+# re-reads and rewrites every candidate CSV (that made each send slower as history grew).
+_HISTORY_CACHE: list[dict] | None = None
+_HISTORY_LOCK = threading.RLock()
+
+
+def load_sent_history(config: dict | None = None, force_rescan: bool = False) -> list[dict]:
     """
-    Scan all candidate CSV files on disk, merge & deduplicate all application records,
-    automatically backfill any blank `sender_email` values, and sync CSV files.
+    Return all application records. The first call (or `force_rescan=True`, e.g. the History
+    "Refresh" button) scans all candidate CSV files on disk, merges & deduplicates records,
+    backfills blank `sender_email` values, and syncs the CSV files. Later calls use memory.
     """
+    global _HISTORY_CACHE
+    with _HISTORY_LOCK:
+        if _HISTORY_CACHE is not None and not force_rescan:
+            return list(_HISTORY_CACHE)
+        merged = _scan_and_sync_history_from_disk(config)
+        _HISTORY_CACHE = merged
+        return list(merged)
+
+
+def _scan_and_sync_history_from_disk(config: dict | None = None) -> list[dict]:
     cfg = config or load_config()
     merged = []
     seen_keys = set()
@@ -881,11 +905,39 @@ def _write_all_history_to_targets(rows: list[dict], config: dict | None = None) 
             pass
 
 
+def _history_target_paths(config: dict | None = None) -> list[Path]:
+    cfg = config or load_config()
+    targets = [PRIMARY_HISTORY_CSV_PATH, BACKUP_HISTORY_CSV_PATH]
+    custom_p = (cfg.get("custom_csv_path") or "").strip()
+    if custom_p:
+        targets.append(Path(custom_p))
+    unique, seen = [], set()
+    for t_path in targets:
+        norm = os.path.normcase(os.path.abspath(str(t_path)))
+        if norm not in seen:
+            seen.add(norm)
+            unique.append(t_path)
+    return unique
+
+
 def append_sent_history(record: dict, config: dict | None = None) -> None:
-    """Append a new application record and synchronize across local CSV files."""
-    existing = load_sent_history(config)
-    existing.append({k: str(record.get(k, "")) for k in CSV_HEADERS})
-    _write_all_history_to_targets(existing, config)
+    """Append one record to memory and append a single row to each synced CSV file."""
+    row = {k: str(record.get(k, "")) for k in CSV_HEADERS}
+    with _HISTORY_LOCK:
+        load_sent_history(config)  # one-time disk scan if the cache is empty
+        _HISTORY_CACHE.append(row)
+        for t_path in _history_target_paths(config):
+            try:
+                t_path.parent.mkdir(parents=True, exist_ok=True)
+                is_new = not t_path.exists() or t_path.stat().st_size == 0
+                # A new file gets the Excel-friendly BOM + header; existing files are appended to.
+                with open(t_path, "a", encoding="utf-8-sig" if is_new else "utf-8", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
+                    if is_new:
+                        writer.writeheader()
+                    writer.writerow(row)
+            except Exception:
+                pass
 
 
 def find_previous_submission(recipient_email: str, config: dict | None = None) -> dict | None:
@@ -1305,10 +1357,16 @@ def apply_surgical_edits_to_resume_copy(
 
     archive_dir = SCRIPT_DIR / "tailored_resumes"
     archive_dir.mkdir(exist_ok=True)
-    ts = datetime.now().strftime("%H%M%S")
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     archive_copy = (
         archive_dir / f"{emp_slug(employment_type)}_{ts}_{os.path.basename(source_resume_path)}"
     )
+    n = 2
+    while archive_copy.exists():  # JDs prepared in parallel can finish within the same second
+        archive_copy = (
+            archive_dir / f"{emp_slug(employment_type)}_{ts}_{n}_{os.path.basename(source_resume_path)}"
+        )
+        n += 1
     shutil.copy2(tailored_path, archive_copy)
 
     return tailored_path, applied_edits
@@ -1382,7 +1440,7 @@ def convert_docx_to_pdf_fast(docx_path: str) -> str:
 
 # ================= Universal Multi-Provider AI Engine (Gemini, OpenAI, Claude, Groq, DeepSeek, Grok, Ollama, etc.) =================
 
-_HTTP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) JDAutoMailer/6.0"
+_HTTP_USER_AGENT = "MedhAI/7.0 (+desktop)"
 
 
 def parse_ai_json_response(raw_text: str) -> dict:
@@ -1435,8 +1493,12 @@ def discover_provider_models_live(
     discovered = []
     try:
         if p_id == "gemini" and clean_key:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models?key={clean_key}"
-            req = urllib.request.Request(url, headers={"User-Agent": _HTTP_USER_AGENT}, method="GET")
+            url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": _HTTP_USER_AGENT, "x-goog-api-key": clean_key},
+                method="GET",
+            )
             with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             skip_kw = (
@@ -1497,6 +1559,7 @@ def _call_single_model_rest(
     system_instruction: str,
     temperature: float = 0.3,
     custom_base_url: str = "",
+    timeout: float = 45,
 ) -> str:
     """
     Execute a single direct REST call to `model_id` on `provider_label` and return raw JSON text.
@@ -1508,31 +1571,50 @@ def _call_single_model_rest(
     clean_key = (api_key or "").strip()
 
     if p_id != "ollama" and not clean_key:
-        raise ValueError(f"API Key for [{provider_label}] is missing in Tab 2 (Settings).")
+        raise ValueError(f"API Key for [{provider_label}] is missing — add it under AI & Settings.")
 
     # 1. Google Gemini Native REST API
     if p_id == "gemini":
         m_clean = model_id.strip().replace("models/", "")
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{m_clean}:generateContent?key={clean_key}"
+            f"{m_clean}:generateContent"
         )
-        payload = {
-            "systemInstruction": {"parts": [{"text": system_instruction}]},
-            "contents": [{"role": "user", "parts": [{"text": contents}]}],
-            "generationConfig": {
-                "temperature": temperature,
-                "responseMimeType": "application/json",
-            },
+        base_gen_cfg = {
+            "temperature": temperature,
+            "responseMimeType": "application/json",
         }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": _HTTP_USER_AGENT},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            resp_json = json.loads(resp.read().decode("utf-8"))
+        gen_cfgs = [base_gen_cfg]
+        # Gemini 3 models "think" at full depth by default (measured ~12s vs ~2s at "low"
+        # for an email). The email + edit plan does not need deep reasoning, so cap it.
+        if m_clean.startswith("gemini-3") or m_clean.startswith("gemini-flash"):
+            gen_cfgs.insert(0, {**base_gen_cfg, "thinkingConfig": {"thinkingLevel": "low"}})
+        resp_json = None
+        for gen_cfg in gen_cfgs:
+            payload = {
+                "systemInstruction": {"parts": [{"text": system_instruction}]},
+                "contents": [{"role": "user", "parts": [{"text": contents}]}],
+                "generationConfig": gen_cfg,
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": _HTTP_USER_AGENT,
+                    # Send the key as a header so it never appears in URLs, logs, or error text.
+                    "x-goog-api-key": clean_key,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    resp_json = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as he:
+                if he.code == 400 and "thinkingConfig" in gen_cfg:
+                    continue  # this model rejects the thinking setting: retry with defaults
+                raise
         candidates = resp_json.get("candidates", [])
         if not candidates:
             raise ValueError(f"Empty candidates from {m_clean}")
@@ -1567,7 +1649,7 @@ def _call_single_model_rest(
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp_json = json.loads(resp.read().decode("utf-8"))
         content_blocks = resp_json.get("content", [])
         chunks = [b.get("text", "") for b in content_blocks if b.get("type") == "text"]
@@ -1634,7 +1716,7 @@ def _call_single_model_rest(
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 resp_json = json.loads(resp.read().decode("utf-8"))
             choices = resp_json.get("choices", [])
             if not choices:
@@ -1650,18 +1732,28 @@ def _call_single_model_rest(
     raise last_err
 
 
-def call_universal_ai_with_failover(
-    config: dict,
-    contents: str,
-    system_instruction: str,
-    temperature: float = 0.3,
-    log_fn=None,
-) -> tuple[dict, str, str]:
-    """
-    Call the user's selected AI Provider & Model with automatic multi-model failover
-    within that provider—and optional cross-provider failover if other API keys are configured!
-    Returns `(parsed_json_dict, provider_used, model_used)`.
-    """
+# Per-attempt network timeout. Hedging (below) means a slow model no longer blocks the run.
+AI_ATTEMPT_TIMEOUT_SECONDS = 45
+# If the current model has not answered after this long, start the next model in parallel.
+AI_HEDGE_AFTER_SECONDS = 12
+AI_MAX_PARALLEL_ATTEMPTS = 2
+# How long to skip a model after it fails: overloaded/timeouts briefly, retired models for the session.
+_COOLDOWN_BUSY_SECONDS = 300
+_COOLDOWN_GONE_SECONDS = 6 * 3600
+
+
+def _set_model_cooldown(prov_name: str, model_id: str, seconds: float) -> None:
+    with _MODEL_COOLDOWN_LOCK:
+        _MODEL_COOLDOWN_UNTIL[(prov_name, model_id)] = time.perf_counter() + seconds
+
+
+def _model_in_cooldown(prov_name: str, model_id: str) -> bool:
+    with _MODEL_COOLDOWN_LOCK:
+        return _MODEL_COOLDOWN_UNTIL.get((prov_name, model_id), 0) > time.perf_counter()
+
+
+def _build_ai_candidates(config: dict) -> list[dict]:
+    """Ordered (provider, model, key) attempts: selected provider first, then other keyed providers."""
     primary_provider = config.get("ai_provider") or "Google Gemini"
     if primary_provider not in AI_PROVIDERS:
         primary_provider = "Google Gemini"
@@ -1674,16 +1766,13 @@ def call_universal_ai_with_failover(
                 if key_val and prov_name != "Ollama (Local Free Offline AI)":
                     provider_order.append(prov_name)
 
-    errors = []
-
+    candidates = []
     for prov_name in provider_order:
         p_info = AI_PROVIDERS[prov_name]
-        p_id = p_info["id"]
         api_key = (config.get("provider_api_keys", {}).get(prov_name) or "").strip()
         if prov_name == "Google Gemini" and not api_key:
             api_key = (config.get("gemini_api_key") or "").strip()
-
-        if p_id != "ollama" and not api_key:
+        if p_info["id"] != "ollama" and not api_key:
             continue
 
         preferred_model = (
@@ -1692,73 +1781,141 @@ def call_universal_ai_with_failover(
             or p_info["default_model"]
         ).strip()
 
-        # Build ordered candidate model list for this provider
-        candidate_models = []
+        models = []
         cached_m = _WORKING_PROVIDER_MODEL.get(prov_name)
         if cached_m:
-            candidate_models.append(cached_m)
-        if preferred_model and preferred_model not in candidate_models:
-            candidate_models.append(preferred_model)
+            models.append(cached_m)
+        if preferred_model and preferred_model not in models:
+            models.append(preferred_model)
         for m in p_info.get("models", []):
-            if m not in candidate_models:
-                candidate_models.append(m)
+            if m not in models:
+                models.append(m)
+        for m in models:
+            candidates.append({"provider": prov_name, "model": m, "key": api_key})
 
-        idx = 0
-        while idx < len(candidate_models):
-            model_id = candidate_models[idx]
-            idx += 1
-            try:
-                raw_text = _call_single_model_rest(
-                    provider_label=prov_name,
-                    model_id=model_id,
-                    api_key=api_key,
-                    contents=contents,
-                    system_instruction=system_instruction,
-                    temperature=temperature,
-                    custom_base_url=config.get("custom_ai_base_url", ""),
-                )
-                parsed = parse_ai_json_response(raw_text)
-                _WORKING_PROVIDER_MODEL[prov_name] = model_id
-                return parsed, prov_name, model_id
+    # Skip models that recently failed, but keep them at the end as a last resort.
+    fresh = [c for c in candidates if not _model_in_cooldown(c["provider"], c["model"])]
+    cooling = [c for c in candidates if _model_in_cooldown(c["provider"], c["model"])]
+    return fresh + cooling
 
-            except urllib.error.HTTPError as http_err:
-                code = http_err.code
-                try:
-                    err_body = http_err.read().decode("utf-8", errors="ignore")
-                except Exception:
-                    err_body = str(http_err)
 
-                if p_id == "gemini":
-                    suggested = re.findall(r"models/([a-zA-Z0-9.\-_]+)", err_body)
-                    for sug in suggested:
-                        if sug not in candidate_models:
-                            candidate_models.insert(idx, sug)
+def call_universal_ai_with_failover(
+    config: dict,
+    contents: str,
+    system_instruction: str,
+    temperature: float = 0.3,
+    log_fn=None,
+) -> tuple[dict, str, str]:
+    """
+    Call the selected AI provider/model with hedged multi-model failover:
+    - a model that errors (503 overloaded, 404 retired, 429 quota, timeout) is skipped immediately
+      and put on a cooldown so later JDs in the batch do not wait on it again;
+    - a model that is simply slow gets a parallel backup request after AI_HEDGE_AFTER_SECONDS,
+      and the first valid answer wins.
+    Returns `(parsed_json_dict, provider_used, model_used)`.
+    """
+    candidates = _build_ai_candidates(config)
+    if not candidates:
+        raise RuntimeError("No AI provider has an API key — add one under AI & Settings.")
 
-                if _WORKING_PROVIDER_MODEL.get(prov_name) == model_id:
-                    _WORKING_PROVIDER_MODEL.pop(prov_name, None)
+    results: "queue.Queue[tuple[dict, object, BaseException | None, float]]" = queue.Queue()
+    custom_base_url = config.get("custom_ai_base_url", "")
+    errors: list[str] = []
+    dead_providers: set[str] = set()
+    next_idx = 0
+    in_flight = 0
 
-                if code in (400, 404, 429, 500, 502, 503, 504):
-                    reason = "High Demand (503)" if code == 503 else f"HTTP {code}"
-                    if log_fn:
-                        log_fn(
-                            f"  ⚠️ [{prov_name} -> {model_id}] returned {reason} — switching to next backup model..."
-                        )
-                    errors.append(f"{prov_name} ({model_id}) -> HTTP {code}")
-                    continue
+    def _attempt(cand: dict) -> None:
+        t0 = time.perf_counter()
+        try:
+            raw_text = _call_single_model_rest(
+                provider_label=cand["provider"],
+                model_id=cand["model"],
+                api_key=cand["key"],
+                contents=contents,
+                system_instruction=system_instruction,
+                temperature=temperature,
+                custom_base_url=custom_base_url,
+                timeout=AI_ATTEMPT_TIMEOUT_SECONDS,
+            )
+            results.put((cand, parse_ai_json_response(raw_text), None, time.perf_counter() - t0))
+        except BaseException as exc:  # reported back to the coordinating thread
+            results.put((cand, None, exc, time.perf_counter() - t0))
 
-                # If 401/403 (invalid API key for this provider), break to next provider if available
-                errors.append(f"{prov_name} ({model_id}) -> HTTP {code}: {err_body[:160]}")
-                break
-
-            except Exception as exc:
-                if _WORKING_PROVIDER_MODEL.get(prov_name) == model_id:
-                    _WORKING_PROVIDER_MODEL.pop(prov_name, None)
-                if log_fn:
-                    log_fn(
-                        f"  ⚠️ [{prov_name} -> {model_id}] failed ({exc}) — trying next model..."
-                    )
-                errors.append(f"{prov_name} ({model_id}) -> {exc}")
+    def _launch_next() -> bool:
+        nonlocal next_idx, in_flight
+        while next_idx < len(candidates):
+            cand = candidates[next_idx]
+            next_idx += 1
+            if cand["provider"] in dead_providers:
                 continue
+            in_flight += 1
+            threading.Thread(target=_attempt, args=(cand,), daemon=True).start()
+            return True
+        return False
+
+    _launch_next()
+    hedge_at = time.perf_counter() + AI_HEDGE_AFTER_SECONDS
+
+    while in_flight > 0:
+        can_hedge = in_flight < AI_MAX_PARALLEL_ATTEMPTS and next_idx < len(candidates)
+        wait_for = max(0.0, hedge_at - time.perf_counter()) if can_hedge else None
+        try:
+            cand, parsed, exc, dt = results.get(timeout=wait_for)
+        except queue.Empty:
+            if _launch_next() and log_fn:
+                log_fn(
+                    f"  • AI is slow (>{AI_HEDGE_AFTER_SECONDS}s) — also trying backup model "
+                    f"[{candidates[next_idx - 1]['model']}] in parallel..."
+                )
+            hedge_at = time.perf_counter() + AI_HEDGE_AFTER_SECONDS
+            continue
+
+        in_flight -= 1
+        prov_name, model_id = cand["provider"], cand["model"]
+
+        if exc is None:
+            _WORKING_PROVIDER_MODEL[prov_name] = model_id
+            return parsed, prov_name, model_id
+
+        if _WORKING_PROVIDER_MODEL.get(prov_name) == model_id:
+            _WORKING_PROVIDER_MODEL.pop(prov_name, None)
+
+        if isinstance(exc, urllib.error.HTTPError):
+            code = exc.code
+            try:
+                err_body = exc.read().decode("utf-8", errors="ignore")
+            except Exception:
+                err_body = str(exc)
+
+            if AI_PROVIDERS[prov_name]["id"] == "gemini":
+                # Gemini 404s name a replacement model: try it next.
+                for sug in re.findall(r"models/([a-zA-Z0-9.\-_]+)", err_body):
+                    if sug != model_id and not any(
+                        c["provider"] == prov_name and c["model"] == sug for c in candidates
+                    ):
+                        candidates.insert(next_idx, {"provider": prov_name, "model": sug, "key": cand["key"]})
+
+            if code in (401, 403):
+                dead_providers.add(prov_name)  # bad key: skip this provider's other models
+                errors.append(f"{prov_name} ({model_id}) -> HTTP {code}: {err_body[:160]}")
+            else:
+                _set_model_cooldown(
+                    prov_name, model_id, _COOLDOWN_GONE_SECONDS if code == 404 else _COOLDOWN_BUSY_SECONDS
+                )
+                errors.append(f"{prov_name} ({model_id}) -> HTTP {code}")
+            reason = "busy (503)" if code == 503 else f"HTTP {code}"
+        else:
+            _set_model_cooldown(prov_name, model_id, _COOLDOWN_BUSY_SECONDS)
+            errors.append(f"{prov_name} ({model_id}) -> {exc}")
+            reason = str(exc) or type(exc).__name__
+
+        if log_fn:
+            log_fn(f"  ⚠️ [{prov_name} -> {model_id}] {reason} after {dt:.1f}s — switching to next model...")
+
+        # A failed slot is refilled at once (no waiting on a model we know has failed).
+        if in_flight < AI_MAX_PARALLEL_ATTEMPTS and _launch_next():
+            hedge_at = time.perf_counter() + AI_HEDGE_AFTER_SECONDS
 
     raise RuntimeError(
         "All configured AI models failed or are unreachable:\n  - "
@@ -2003,15 +2160,20 @@ def _open_authenticated_smtp_connection(
     log_fn=None,
     fallback_passwords: list[str] | None = None,
     on_password_healed=None,
+    allow_insecure_tls: bool = False,
 ):
     """
     Connect and authenticate to SMTP using the exact proven Port 465 (SSL) and Port 587 (STARTTLS)
     handshake from GMAIL-TEST-PASSWORD-WINDOW-V2.
+
+    Certificate verification is always attempted first. Retrying WITHOUT verification (needed only
+    behind antivirus / corporate TLS inspection) happens only when `allow_insecure_tls` is True,
+    because sending a password over an unverified connection exposes it to interception.
     """
     clean_email = "".join(str(sender_email or "").split()).strip("\"'")
     if not clean_email:
         raise ValueError(
-            "Sender email address is empty. Please enter your Sender Email in Tab 2."
+            "Sender email address is empty. Please enter your sender email under AI & Settings → Sender accounts."
         )
 
     is_gmail = clean_email.lower().endswith(("@gmail.com", "@googlemail.com"))
@@ -2025,13 +2187,13 @@ def _open_authenticated_smtp_connection(
     if not clean_password:
         raise ValueError(
             f"App Password for {clean_email} is empty (0 characters after removing whitespace). "
-            f"Click '🔑 Set & Test' next to {clean_email} in Tab 2 to paste your 16-character App Password."
+            f"Use 'Set & test' for {clean_email} under AI & Settings → Sender accounts to paste your App Password."
         )
 
     if is_gmail and len(clean_password) != 16:
         raise ValueError(
             f"App Password for {clean_email} has {len(clean_password)} characters after removing whitespace "
-            f"(expected exactly 16 characters). Click '🔑 Set & Test' or '🗑 Clear' in Tab 2 and paste only "
+            f"(expected exactly 16 characters). Use 'Clear' then 'Set & test' under AI & Settings → Sender accounts and paste only "
             f"the 16-character Google App Password."
         )
 
@@ -2069,14 +2231,22 @@ def _open_authenticated_smtp_connection(
             server_resp = _response_text(auth_err.smtp_error)
             _WORKING_SMTP_STRATEGY.pop(clean_email.lower(), None)
             raise ValueError(
-                f"Gmail rejected login for {clean_email} on {smtp_host}:{port} "
+                f"{smtp_host} rejected login for {clean_email} on port {port} "
                 f"(SMTP {auth_err.smtp_code}, password length: {len(clean_password)} chars).\n"
                 f"Server response: {server_resp}\n\n"
-                f"Click '🔑 Set & Test' next to {clean_email} in Tab 2 to paste & verify your 16-character App Password."
+                f"Open AI & Settings → Sender accounts and use 'Set & Test' for {clean_email} "
+                "to paste and verify your App Password."
             ) from auth_err
 
         except ssl.SSLError as ssl_err:
-            # Fallback for local antivirus SSL inspection if needed
+            if not allow_insecure_tls:
+                errors.append(
+                    f"Port {port}: TLS certificate verification failed ({ssl_err}). If antivirus or a "
+                    "corporate proxy inspects TLS traffic, enable 'Allow unverified TLS' in Settings."
+                )
+                continue
+            if log_fn:
+                log_fn(f"  ⚠️ Port {port}: retrying WITHOUT certificate verification (enabled in Settings).")
             try:
                 srv = _connect_and_authenticate_single_port(
                     smtp_host=smtp_host,
@@ -2095,12 +2265,12 @@ def _open_authenticated_smtp_connection(
             except smtplib.SMTPAuthenticationError as auth_err:
                 server_resp = _response_text(auth_err.smtp_error)
                 raise ValueError(
-                    f"Gmail rejected login for {clean_email} on {smtp_host}:{port} "
+                    f"{smtp_host} rejected login for {clean_email} on port {port} "
                     f"(SMTP {auth_err.smtp_code}, password length: {len(clean_password)} chars).\n"
                     f"Server response: {server_resp}"
                 ) from auth_err
             except Exception as exc2:
-                errors.append(f"Port {port}: { ssl_err } / { exc2 }")
+                errors.append(f"Port {port}: {ssl_err} / {exc2}")
 
         except Exception as exc:
             errors.append(f"Port {port}: {type(exc).__name__}: {exc}")
@@ -2109,6 +2279,69 @@ def _open_authenticated_smtp_connection(
         f"Could not connect to {smtp_host} on Port 587 or Port 465.\nDetails:\n  - "
         + "\n  - ".join(errors)
     )
+
+
+class SmtpConnectionPool:
+    """
+    Keeps one authenticated SMTP connection per sender open for a whole batch, so each email
+    skips the TCP + TLS handshake + login (~1-3s). Stale connections are detected and reopened.
+    """
+
+    MAX_AGE_SECONDS = 240  # Gmail drops idle sessions after a few minutes; reconnect before that
+    IDLE_CHECK_SECONDS = 20  # after this much idle time, NOOP-check the connection first
+
+    def __init__(self):
+        self._conns: dict[tuple[str, str], tuple[object, float, float]] = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[str, str], opener):
+        now = time.perf_counter()
+        with self._lock:
+            entry = self._conns.get(key)
+        if entry:
+            srv, opened_at, last_used = entry
+            alive = now - opened_at < self.MAX_AGE_SECONDS
+            if alive and now - last_used > self.IDLE_CHECK_SECONDS:
+                try:
+                    alive = srv.noop()[0] == 250
+                except Exception:
+                    alive = False
+            if alive:
+                return srv
+            self.discard(key)
+        srv = opener()
+        with self._lock:
+            self._conns[key] = (srv, now, now)
+        return srv
+
+    def mark_used(self, key: tuple[str, str]) -> None:
+        with self._lock:
+            entry = self._conns.get(key)
+            if entry:
+                self._conns[key] = (entry[0], entry[1], time.perf_counter())
+
+    def discard(self, key: tuple[str, str]) -> None:
+        with self._lock:
+            entry = self._conns.pop(key, None)
+        if entry:
+            _close_smtp_quietly(entry[0])
+
+    def close_all(self) -> None:
+        with self._lock:
+            entries = list(self._conns.values())
+            self._conns.clear()
+        for srv, _, _ in entries:
+            _close_smtp_quietly(srv)
+
+
+def _close_smtp_quietly(server) -> None:
+    try:
+        server.quit()
+    except Exception:
+        try:
+            server.close()
+        except Exception:
+            pass
 
 
 def send_email_with_attachment(
@@ -2124,8 +2357,13 @@ def send_email_with_attachment(
     log_fn=None,
     fallback_passwords: list[str] | None = None,
     on_password_healed=None,
+    allow_insecure_tls: bool = False,
+    smtp_pool: "SmtpConnectionPool | None" = None,
 ) -> str:
-    """Send a multipart email (clean Plain-Text + Rich HTML) via direct SMTP and return `Message-ID`."""
+    """
+    Send a multipart email (clean Plain-Text + Rich HTML) via direct SMTP and return `Message-ID`.
+    With `smtp_pool`, the sender's authenticated connection is reused across emails.
+    """
     clean_sender = "".join(str(sender_email or "").split()).strip("\"'")
     clean_recipient = "".join(str(recipient_email or "").split()).strip("\"'")
     clean_body = clean_email_body_no_asterisks(body)
@@ -2163,29 +2401,888 @@ def send_email_with_attachment(
             filename=os.path.basename(attachment_path),
         )
 
-    server = _open_authenticated_smtp_connection(
-        smtp_server=smtp_server.strip() or "smtp.gmail.com",
-        preferred_port=int(smtp_port or 587),
-        sender_email=clean_sender,
-        sender_password=sender_password,
-        log_fn=log_fn,
-        fallback_passwords=fallback_passwords,
-        on_password_healed=on_password_healed,
-    )
+    def _open():
+        return _open_authenticated_smtp_connection(
+            smtp_server=smtp_server.strip() or "smtp.gmail.com",
+            preferred_port=int(smtp_port or 587),
+            sender_email=clean_sender,
+            sender_password=sender_password,
+            log_fn=log_fn,
+            fallback_passwords=fallback_passwords,
+            on_password_healed=on_password_healed,
+            allow_insecure_tls=allow_insecure_tls,
+        )
+
+    if smtp_pool is None:
+        server = _open()
+        try:
+            server.send_message(msg)
+        finally:
+            _close_smtp_quietly(server)
+        return msg_id
+
+    pool_key = ((smtp_server or "").strip().lower(), clean_sender.lower())
+    server = smtp_pool.get(pool_key, _open)
     try:
         server.send_message(msg)
-    finally:
-        try:
-            server.quit()
-        except Exception:
-            try:
-                server.close()
-            except Exception:
-                pass
+    except (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused):
+        # The server answered and refused the message: report it, never resend.
+        smtp_pool.mark_used(pool_key)
+        raise
+    except (smtplib.SMTPServerDisconnected, ConnectionError, OSError) as exc:
+        # The reused connection died before the message was accepted: reconnect once and resend.
+        smtp_pool.discard(pool_key)
+        if log_fn:
+            log_fn(f"  • SMTP connection was closed by the server ({type(exc).__name__}) — reconnecting...")
+        server = smtp_pool.get(pool_key, _open)
+        server.send_message(msg)
+    smtp_pool.mark_used(pool_key)
     return msg_id
 
 
+# ================= Small Parsing Helpers =================
+
+
+def _is_gmail_address(addr: str) -> bool:
+    return "".join(str(addr or "").split()).lower().endswith(("@gmail.com", "@googlemail.com"))
+
+
+def _safe_int(raw, default: int) -> int:
+    try:
+        return int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(raw, default: float) -> float:
+    try:
+        return float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+# ================= Modern Desktop Theme =================
+
+PALETTE = {
+    "bg": "#0b1020",
+    "sidebar": "#080c18",
+    "sidebar_hover": "#10162a",
+    "sidebar_active": "#161d35",
+    "surface": "#111729",
+    "surface_alt": "#0e1426",
+    "elevated": "#1b2338",
+    "input": "#0c1222",
+    "border": "#1e263b",
+    "border_strong": "#2a3450",
+    "text": "#e6e9f2",
+    "text_muted": "#97a0b8",
+    "text_faint": "#5f6982",
+    "accent": "#6366f1",
+    "accent_hover": "#7c7ff5",
+    "accent_pressed": "#4f46e5",
+    "accent_disabled": "#2b2d63",
+    "accent_soft": "#1f2152",
+    "accent_text": "#a5b4fc",
+    "selection": "#3730a3",
+    "success": "#34d399",
+    "warning": "#fbbf24",
+    "danger": "#f87171",
+    "danger_bg": "#2a1419",
+    "danger_hover": "#4a1c24",
+    "danger_border": "#5b2129",
+    "console": "#070b16",
+}
+
+FONTS: dict = {}
+UI_SCALE = 1.0
+
+
+def S(px: float) -> int:
+    """Scale a pixel measurement for the current display DPI."""
+    return max(1, int(round(px * UI_SCALE)))
+
+
+def _enable_windows_dpi_awareness() -> None:
+    """Render crisp (non-blurry) text on high-DPI Windows displays. Must run before tk.Tk()."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            import ctypes
+
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _apply_dark_titlebar(win) -> None:
+    """Use a dark native title bar on Windows 10/11 so the window chrome matches the theme."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        on = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new / old builds)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(on), ctypes.sizeof(on)
+            ) == 0:
+                break
+        hex_bg = PALETTE["sidebar"].lstrip("#")
+        colorref = ctypes.c_int(int(hex_bg[4:6] + hex_bg[2:4] + hex_bg[0:2], 16))
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(  # DWMWA_CAPTION_COLOR (Windows 11)
+            hwnd, 35, ctypes.byref(colorref), ctypes.sizeof(colorref)
+        )
+    except Exception:
+        pass
+
+
+def _make_app_icon(root) -> "tk.PhotoImage | None":
+    """Draw a small rounded indigo app icon (no image files needed)."""
+    try:
+        size = 32
+        radius = 8
+        img = tk.PhotoImage(width=size, height=size)
+        accent = PALETTE["accent"]
+        for y in range(size):
+            for x in range(size):
+                dx = max(radius - x, 0, x - (size - 1 - radius))
+                dy = max(radius - y, 0, y - (size - 1 - radius))
+                if dx * dx + dy * dy > radius * radius:
+                    continue  # leave corner pixels transparent
+                # Simple white "M": two stems plus two diagonals meeting in the middle
+                stems = 9 <= y <= 22 and (9 <= x <= 11 or 20 <= x <= 22)
+                diag = 9 <= y <= 16 and (
+                    abs(x - (11 + (y - 9) * 0.64)) <= 1.1 or abs(x - (20 - (y - 9) * 0.64)) <= 1.1
+                )
+                img.put("#ffffff" if (stems or diag) else accent, (x, y))
+        return img
+    except Exception:
+        return None
+
+
+def apply_modern_theme(root) -> None:
+    """Configure a flat, dark, modern ttk theme for the whole application."""
+    global UI_SCALE
+    import tkinter.font as tkfont
+
+    P = PALETTE
+    try:
+        UI_SCALE = min(2.5, max(1.0, root.winfo_fpixels("1i") / 96.0))
+    except Exception:
+        UI_SCALE = 1.0
+
+    families = set(tkfont.families(root))
+    ui = next(
+        (
+            f
+            for f in (
+                "Segoe UI Variable Text",
+                "Segoe UI",
+                "Inter",
+                "SF Pro Text",
+                "Helvetica Neue",
+                "Ubuntu",
+                "Cantarell",
+                "DejaVu Sans",
+                "Arial",
+            )
+            if f in families
+        ),
+        "TkDefaultFont",
+    )
+    ui_display = next(
+        (f for f in ("Segoe UI Variable Display", "Segoe UI Semibold", ui) if f in families),
+        ui,
+    )
+    mono = next(
+        (
+            f
+            for f in (
+                "Cascadia Mono",
+                "Cascadia Code",
+                "JetBrains Mono",
+                "Consolas",
+                "SF Mono",
+                "Menlo",
+                "DejaVu Sans Mono",
+                "Courier New",
+            )
+            if f in families
+        ),
+        "TkFixedFont",
+    )
+
+    FONTS.clear()
+    FONTS.update(
+        {
+            "ui_family": ui,
+            "mono_family": mono,
+            "ui": (ui, 9),
+            "ui_bold": (ui, 9, "bold"),
+            "small": (ui, 8),
+            "small_bold": (ui, 8, "bold"),
+            "caption": (ui, 7, "bold"),
+            "h1": (ui_display, 16, "bold"),
+            "h2": (ui, 11, "bold"),
+            "section": (ui, 9, "bold"),
+            "brand": (ui_display, 14, "bold"),
+            "logo": (ui_display, 14, "bold"),
+            "nav_icon": (ui, 11),
+            "mono": (mono, 9),
+            "mono_small": (mono, 8),
+            "timer": (mono, 18, "bold"),
+            "button": (ui, 9),
+            "button_bold": (ui, 9, "bold"),
+        }
+    )
+
+    for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkCaptionFont"):
+        try:
+            tkfont.nametofont(name).configure(family=ui, size=9)
+        except tk.TclError:
+            pass
+
+    root.configure(bg=P["bg"])
+    # Combobox drop-down list colours
+    root.option_add("*TCombobox*Listbox.background", P["elevated"])
+    root.option_add("*TCombobox*Listbox.foreground", P["text"])
+    root.option_add("*TCombobox*Listbox.selectBackground", P["accent"])
+    root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+    root.option_add("*TCombobox*Listbox.font", FONTS["ui"])
+    root.option_add("*TCombobox*Listbox.borderWidth", 0)
+    root.option_add("*TCombobox*Listbox.relief", "flat")
+
+    style = ttk.Style(root)
+    style.theme_use("clam")
+
+    style.configure(
+        ".",
+        background=P["surface"],
+        foreground=P["text"],
+        fieldbackground=P["input"],
+        bordercolor=P["border"],
+        lightcolor=P["surface"],
+        darkcolor=P["surface"],
+        troughcolor=P["input"],
+        focuscolor=P["surface"],
+        selectbackground=P["selection"],
+        selectforeground="#ffffff",
+        insertcolor=P["text"],
+        font=FONTS["ui"],
+        relief="flat",
+    )
+    style.map(".", foreground=[("disabled", P["text_faint"])])
+
+    # ---- Frames & labels ----
+    style.configure("TFrame", background=P["surface"])
+    style.configure("App.TFrame", background=P["bg"])
+    style.configure("TLabel", background=P["surface"], foreground=P["text"])
+    style.configure("App.TLabel", background=P["bg"], foreground=P["text"])
+    style.configure("AppMuted.TLabel", background=P["bg"], foreground=P["text_muted"], font=FONTS["small"])
+    style.configure("PageTitle.TLabel", background=P["bg"], foreground=P["text"], font=FONTS["h1"])
+    style.configure("PageSub.TLabel", background=P["bg"], foreground=P["text_muted"], font=FONTS["ui"])
+    style.configure("CardTitle.TLabel", background=P["surface"], foreground=P["text"], font=FONTS["h2"])
+    style.configure("Section.TLabel", background=P["surface"], foreground=P["text"], font=FONTS["section"])
+    style.configure("Muted.TLabel", background=P["surface"], foreground=P["text_muted"], font=FONTS["small"])
+    style.configure("Field.TLabel", background=P["surface"], foreground=P["text_muted"], font=FONTS["small_bold"])
+    style.configure("FieldHint.TLabel", background=P["surface"], foreground=P["text_faint"], font=FONTS["small"])
+    style.configure("FieldOk.TLabel", background=P["surface"], foreground=P["success"], font=FONTS["small_bold"])
+    style.configure("FieldWarn.TLabel", background=P["surface"], foreground=P["warning"], font=FONTS["small_bold"])
+    style.configure("Status.TLabel", background=P["surface"], foreground=P["text"], font=FONTS["ui_bold"])
+    style.configure(
+        "Badge.TLabel",
+        background=P["accent_soft"],
+        foreground=P["accent_text"],
+        font=FONTS["caption"],
+        padding=(S(8), S(2)),
+    )
+    style.configure("TSeparator", background=P["border"])
+
+    # ---- Buttons ----
+    btn_pad = (S(12), S(5))
+    style.configure(
+        "TButton",
+        background=P["elevated"],
+        foreground=P["text"],
+        bordercolor=P["border_strong"],
+        lightcolor=P["elevated"],
+        darkcolor=P["elevated"],
+        focuscolor=P["elevated"],
+        focusthickness=0,
+        padding=btn_pad,
+        font=FONTS["button"],
+        anchor="center",
+    )
+    style.map(
+        "TButton",
+        background=[("disabled", P["surface"]), ("pressed", P["border"]), ("active", P["border_strong"])],
+        lightcolor=[("disabled", P["surface"]), ("pressed", P["border"]), ("active", P["border_strong"])],
+        darkcolor=[("disabled", P["surface"]), ("pressed", P["border"]), ("active", P["border_strong"])],
+        bordercolor=[("focus", P["accent"]), ("disabled", P["border"])],
+        foreground=[("disabled", P["text_faint"])],
+    )
+
+    def _variant(name, bg, fg, hover, pressed, border=None, disabled_bg=None, disabled_fg=None, font=None,
+                 padding=None, disabled_border=None):
+        border = border or bg
+        style.configure(
+            name,
+            background=bg,
+            foreground=fg,
+            bordercolor=border,
+            lightcolor=bg,
+            darkcolor=bg,
+            focuscolor=bg,
+            font=font or FONTS["button"],
+            padding=padding or btn_pad,
+        )
+        dbg = disabled_bg or P["surface"]
+        style.map(
+            name,
+            background=[("disabled", dbg), ("pressed", pressed), ("active", hover)],
+            lightcolor=[("disabled", dbg), ("pressed", pressed), ("active", hover)],
+            darkcolor=[("disabled", dbg), ("pressed", pressed), ("active", hover)],
+            bordercolor=[("disabled", disabled_border or dbg), ("focus", P["accent_text"]), ("active", hover)],
+            foreground=[("disabled", disabled_fg or P["text_faint"])],
+        )
+
+    _variant(
+        "Accent.TButton", P["accent"], "#ffffff", P["accent_hover"], P["accent_pressed"],
+        disabled_bg=P["accent_disabled"], disabled_fg="#8b90c9", font=FONTS["button_bold"],
+    )
+    _variant(
+        "Danger.TButton", P["danger_bg"], P["danger"], P["danger_hover"], P["danger_border"],
+        border=P["danger_border"], font=FONTS["button_bold"], disabled_border=P["border"],
+    )
+    _variant("Ghost.TButton", P["bg"], P["text_muted"], P["elevated"], P["border"], border=P["border_strong"])
+    _variant("CardGhost.TButton", P["surface"], P["text_muted"], P["elevated"], P["border"], border=P["border_strong"])
+    small_pad = (S(9), S(3))
+    _variant(
+        "Small.TButton", P["elevated"], P["text"], P["border_strong"], P["border"],
+        border=P["border_strong"], font=FONTS["small"], padding=small_pad,
+    )
+    _variant(
+        "SmallAccent.TButton", P["accent"], "#ffffff", P["accent_hover"], P["accent_pressed"],
+        disabled_bg=P["accent_disabled"], font=FONTS["small_bold"], padding=small_pad,
+    )
+    _variant(
+        "SmallGhost.TButton", P["surface"], P["text_muted"], P["elevated"], P["border"],
+        border=P["border_strong"], font=FONTS["small"], padding=small_pad,
+    )
+    style.map("Ghost.TButton", foreground=[("disabled", P["text_faint"]), ("active", P["text"])])
+    style.map("CardGhost.TButton", foreground=[("disabled", P["text_faint"]), ("active", P["text"])])
+    style.map("SmallGhost.TButton", foreground=[("disabled", P["text_faint"]), ("active", P["text"])])
+
+    # ---- Inputs ----
+    entry_pad = (S(8), S(4))
+    style.configure(
+        "TEntry",
+        fieldbackground=P["input"],
+        foreground=P["text"],
+        bordercolor=P["border_strong"],
+        lightcolor=P["input"],
+        darkcolor=P["input"],
+        insertcolor=P["text"],
+        padding=entry_pad,
+    )
+    style.map(
+        "TEntry",
+        bordercolor=[("focus", P["accent"])],
+        lightcolor=[("focus", P["input"])],
+        fieldbackground=[("disabled", P["surface"]), ("readonly", P["surface"])],
+    )
+    style.configure(
+        "TCombobox",
+        fieldbackground=P["input"],
+        background=P["input"],
+        foreground=P["text"],
+        bordercolor=P["border_strong"],
+        lightcolor=P["input"],
+        darkcolor=P["input"],
+        arrowcolor=P["text_muted"],
+        arrowsize=S(13),
+        insertcolor=P["text"],
+        padding=entry_pad,
+        selectbackground=P["input"],
+        selectforeground=P["text"],
+    )
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", P["input"]), ("disabled", P["surface"])],
+        background=[("active", P["elevated"]), ("readonly", P["input"])],
+        bordercolor=[("focus", P["accent"]), ("active", P["border_strong"])],
+        lightcolor=[("focus", P["input"])],
+        darkcolor=[("focus", P["input"])],
+        arrowcolor=[("active", P["text"])],
+        selectbackground=[("focus", P["input"])],
+        selectforeground=[("focus", P["text"])],
+        foreground=[("readonly", P["text"]), ("disabled", P["text_faint"])],
+    )
+
+    for name, bg in (("TCheckbutton", P["surface"]), ("App.TCheckbutton", P["bg"])):
+        style.configure(
+            name,
+            background=bg,
+            foreground=P["text"],
+            indicatorbackground=P["input"],
+            indicatorforeground="#ffffff",
+            indicatormargin=(0, 0, S(8), 0),
+            indicatorsize=S(14),
+            upperbordercolor=P["border_strong"],
+            lowerbordercolor=P["border_strong"],
+            focuscolor=bg,
+            focusthickness=0,
+            padding=(0, S(3)),
+            font=FONTS["ui"],
+        )
+        style.map(
+            name,
+            background=[("active", bg)],
+            foreground=[("disabled", P["text_faint"]), ("active", "#ffffff")],
+            indicatorbackground=[
+                ("disabled", P["surface"]),
+                ("pressed", P["accent_pressed"]),
+                ("selected", P["accent"]),
+                ("active", P["elevated"]),
+            ],
+            upperbordercolor=[("selected", P["accent"]), ("active", P["accent_text"])],
+            lowerbordercolor=[("selected", P["accent"]), ("active", P["accent_text"])],
+        )
+
+    # Replace clam's "X" indicator with rounded, modern checkbox images
+    try:
+        box = S(15)
+        gap = S(8)
+        _THEME_IMAGES.clear()
+        img_off = _render_checkbox_image(box, gap, P["input"], P["border_strong"], None)
+        img_hover = _render_checkbox_image(box, gap, P["elevated"], P["accent_text"], None)
+        img_on = _render_checkbox_image(box, gap, P["accent"], P["accent"], "#ffffff")
+        img_on_hover = _render_checkbox_image(box, gap, P["accent_hover"], P["accent_hover"], "#ffffff")
+        img_dis = _render_checkbox_image(box, gap, P["surface"], P["border"], None)
+        img_on_dis = _render_checkbox_image(box, gap, P["accent_disabled"], P["accent_disabled"], "#8b90c9")
+        _THEME_IMAGES.extend([img_off, img_hover, img_on, img_on_hover, img_dis, img_on_dis])
+        style.element_create(
+            "Modern.Checkbutton.indicator",
+            "image",
+            img_off,
+            ("disabled", "selected", img_on_dis),
+            ("disabled", img_dis),
+            ("active", "selected", img_on_hover),
+            ("selected", img_on),
+            ("active", img_hover),
+        )
+        check_layout = [
+            (
+                "Checkbutton.padding",
+                {
+                    "sticky": "nswe",
+                    "children": [
+                        ("Modern.Checkbutton.indicator", {"side": "left", "sticky": ""}),
+                        ("Checkbutton.label", {"side": "left", "sticky": "nswe"}),
+                    ],
+                },
+            )
+        ]
+        style.layout("TCheckbutton", check_layout)
+        style.layout("App.TCheckbutton", check_layout)
+    except tk.TclError:
+        pass  # fall back to the default clam indicator
+
+    # ---- Scrollbars (thin, arrow-less) ----
+    for orient, sticky in (("Vertical", "ns"), ("Horizontal", "ew")):
+        layout = [
+            (
+                f"{orient}.Scrollbar.trough",
+                {"sticky": sticky, "children": [(f"{orient}.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]},
+            )
+        ]
+        for prefix, trough in (("", P["surface"]), ("App.", P["bg"]), ("Input.", P["input"]), ("Console.", P["console"])):
+            sb_style = f"{prefix}{orient}.TScrollbar"
+            style.layout(sb_style, layout)
+            style.configure(
+                sb_style,
+                troughcolor=trough,
+                background=P["border_strong"],
+                bordercolor=trough,
+                lightcolor=P["border_strong"],
+                darkcolor=P["border_strong"],
+                arrowsize=S(9),
+                gripcount=0,
+                relief="flat",
+            )
+            style.map(
+                sb_style,
+                background=[("pressed", P["text_faint"]), ("active", P["text_faint"])],
+                lightcolor=[("pressed", P["text_faint"]), ("active", P["text_faint"])],
+                darkcolor=[("pressed", P["text_faint"]), ("active", P["text_faint"])],
+            )
+
+    # ---- Progress bar ----
+    style.configure(
+        "Accent.Horizontal.TProgressbar",
+        troughcolor=P["input"],
+        background=P["accent"],
+        bordercolor=P["input"],
+        lightcolor=P["accent"],
+        darkcolor=P["accent"],
+        thickness=S(4),
+    )
+
+    # ---- Treeview ----
+    style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+    style.configure(
+        "Treeview",
+        background=P["surface"],
+        fieldbackground=P["surface"],
+        foreground=P["text"],
+        bordercolor=P["surface"],
+        lightcolor=P["surface"],
+        darkcolor=P["surface"],
+        rowheight=S(27),
+        font=FONTS["ui"],
+    )
+    style.map(
+        "Treeview",
+        background=[("selected", P["selection"])],
+        foreground=[("selected", "#ffffff")],
+    )
+    style.configure(
+        "Treeview.Heading",
+        background=P["surface_alt"],
+        foreground=P["text_muted"],
+        bordercolor=P["border"],
+        lightcolor=P["surface_alt"],
+        darkcolor=P["surface_alt"],
+        relief="flat",
+        padding=(S(8), S(6)),
+        font=FONTS["small_bold"],
+    )
+    style.map("Treeview.Heading", background=[("active", P["elevated"])], foreground=[("active", P["text"])])
+
+    # ---- Notebook with hidden tabs (navigation lives in the sidebar) ----
+    style.layout("Hidden.TNotebook.Tab", [])
+    style.layout("Hidden.TNotebook", [("Notebook.client", {"sticky": "nswe"})])
+    style.configure(
+        "Hidden.TNotebook",
+        background=P["bg"],
+        borderwidth=0,
+        bordercolor=P["bg"],
+        lightcolor=P["bg"],
+        darkcolor=P["bg"],
+        tabmargins=0,
+        padding=0,
+    )
+
+    # ---- Paned windows ----
+    style.configure("TPanedwindow", background=P["bg"])
+    style.configure(
+        "Sash",
+        sashthickness=S(10),
+        gripcount=0,
+        background=P["bg"],
+        lightcolor=P["bg"],
+        darkcolor=P["bg"],
+        bordercolor=P["bg"],
+    )
+
+
+_THEME_IMAGES: list = []  # keep references so Tk does not garbage-collect theme images
+
+
+def _render_checkbox_image(size: int, pad_right: int, fill: str, border: str, check: str | None):
+    """Draw a rounded checkbox (optionally with a checkmark) as a PhotoImage."""
+    img = tk.PhotoImage(width=size + pad_right, height=size)
+    radius = max(2, size // 4)
+    bw = max(1, round(size / 14))
+
+    def seg_dist(px, py, ax, ay, bx, by):
+        vx, vy = bx - ax, by - ay
+        t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / float(vx * vx + vy * vy)))
+        cx, cy = ax + t * vx, ay + t * vy
+        return ((px - cx) ** 2 + (py - cy) ** 2) ** 0.5
+
+    p1 = (size * 0.24, size * 0.52)
+    p2 = (size * 0.43, size * 0.71)
+    p3 = (size * 0.77, size * 0.31)
+    stroke = max(1.0, size * 0.085)
+    for y in range(size):
+        row = []
+        for x in range(size):
+            dx = max(radius - x, 0, x - (size - 1 - radius))
+            dy = max(radius - y, 0, y - (size - 1 - radius))
+            d2 = dx * dx + dy * dy
+            if d2 > radius * radius:
+                row.append(None)
+                continue
+            edge = x < bw or y < bw or x >= size - bw or y >= size - bw or d2 > (radius - bw) ** 2
+            color = border if edge else fill
+            if check is not None:
+                cxp, cyp = x + 0.5, y + 0.5
+                if min(seg_dist(cxp, cyp, *p1, *p2), seg_dist(cxp, cyp, *p2, *p3)) <= stroke:
+                    color = check
+            row.append(color)
+        for x, color in enumerate(row):
+            if color:
+                img.put(color, (x, y))
+    return img
+
+
+def _draw_rounded_rect(canvas, x1, y1, x2, y2, r, **kwargs):
+    points = [
+        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+        x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+    ]
+    return canvas.create_polygon(points, smooth=True, **kwargs)
+
+
+class Tooltip:
+    """Lightweight hover tooltip."""
+
+    def __init__(self, widget, text: str, delay_ms: int = 450):
+        self.widget = widget
+        self.text = text
+        self.delay_ms = delay_ms
+        self._after_id = None
+        self._tip = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _event=None):
+        self._cancel()
+        self._after_id = self.widget.after(self.delay_ms, self._show)
+
+    def _cancel(self):
+        if self._after_id:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _show(self):
+        if self._tip or not self.text:
+            return
+        try:
+            x = self.widget.winfo_rootx() + S(4)
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + S(6)
+            tip = tk.Toplevel(self.widget)
+            tip.wm_overrideredirect(True)
+            tip.configure(bg=PALETTE["border_strong"])
+            tk.Label(
+                tip,
+                text=self.text,
+                bg=PALETTE["elevated"],
+                fg=PALETTE["text"],
+                font=FONTS.get("small"),
+                padx=S(8),
+                pady=S(4),
+                justify=tk.LEFT,
+            ).pack(padx=1, pady=1)
+            tip.wm_geometry(f"+{x}+{y}")
+            self._tip = tip
+        except Exception:
+            self._tip = None
+
+    def _hide(self, _event=None):
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+
+class ModernText(tk.Frame):
+    """A flat, themed multi-line text box with a thin scrollbar. The tk.Text is `.text`."""
+
+    def __init__(
+        self,
+        parent,
+        *,
+        height: int = 6,
+        mono: bool = False,
+        readonly: bool = False,
+        console: bool = False,
+        font=None,
+        wrap=tk.WORD,
+    ):
+        P = PALETTE
+        bg = P["console"] if console else P["input"]
+        super().__init__(
+            parent,
+            bg=bg,
+            highlightthickness=1,
+            highlightbackground=P["border"] if console else P["border_strong"],
+            highlightcolor=P["border_strong"],
+        )
+        self._idle_border = P["border"] if console else P["border_strong"]
+        self.text = tk.Text(
+            self,
+            wrap=wrap,
+            height=height,
+            bg=bg,
+            fg=P["text"],
+            insertbackground=P["text"],
+            selectbackground=P["selection"],
+            selectforeground="#ffffff",
+            inactiveselectbackground=P["selection"],
+            relief=tk.FLAT,
+            borderwidth=0,
+            highlightthickness=0,
+            padx=S(10),
+            pady=S(7),
+            font=font or (FONTS["mono"] if (mono or console) else FONTS["ui"]),
+            undo=not readonly,
+            spacing1=S(1),
+            spacing3=S(1),
+        )
+        sb_style = "Console.Vertical.TScrollbar" if console else "Input.Vertical.TScrollbar"
+        self.vsb = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self.text.yview, style=sb_style)
+        self.text.configure(yscrollcommand=self.vsb.set)
+        self.text.grid(row=0, column=0, sticky="nsew")
+        self.vsb.grid(row=0, column=1, sticky="ns", padx=(0, S(3)), pady=S(3))
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        if readonly:
+            self.text.configure(state=tk.DISABLED)
+        else:
+            self.text.bind("<FocusIn>", lambda _e: self.configure(highlightbackground=P["accent"]), add="+")
+            self.text.bind("<FocusOut>", lambda _e: self.configure(highlightbackground=self._idle_border), add="+")
+
+
+def make_card(parent, title: str | None = None, subtitle: str | None = None, padding: int | None = None):
+    """Create a bordered surface card. Returns the card; put content in `card.body`,
+    header buttons/badges in `card.actions`."""
+    P = PALETTE
+    pad = S(15) if padding is None else padding
+    card = tk.Frame(
+        parent,
+        bg=P["surface"],
+        highlightthickness=1,
+        highlightbackground=P["border"],
+        highlightcolor=P["border"],
+    )
+    card.actions = None
+    if title:
+        head = ttk.Frame(card)
+        head.pack(fill=tk.X, padx=pad, pady=(pad, 0))
+        left = ttk.Frame(head)
+        left.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Label(left, text=title, style="CardTitle.TLabel").pack(anchor="w")
+        if subtitle:
+            ttk.Label(left, text=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(S(2), 0))
+        card.actions = ttk.Frame(head)
+        card.actions.pack(side=tk.RIGHT, anchor="n")
+    card.body = ttk.Frame(card)
+    card.body.pack(fill=tk.BOTH, expand=True, padx=pad, pady=(S(10) if title else pad, pad))
+    return card
+
+
+class ScrollFrame(ttk.Frame):
+    """Vertically scrollable container. Put children in `.inner`."""
+
+    def __init__(self, parent):
+        super().__init__(parent, style="App.TFrame")
+        self.canvas = tk.Canvas(self, bg=PALETTE["bg"], highlightthickness=0, bd=0)
+        self.vsb = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self.canvas.yview, style="App.Vertical.TScrollbar")
+        self.inner = ttk.Frame(self.canvas, style="App.TFrame")
+        self._win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.vsb.pack(side=tk.RIGHT, fill=tk.Y, padx=(S(6), 0))
+        self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind(
+            "<Configure>", lambda e: self.canvas.itemconfigure(self._win, width=e.width - S(2))
+        )
+        self.bind_all("<MouseWheel>", self._on_wheel, add="+")
+        self.bind_all("<Button-4>", self._on_wheel, add="+")
+        self.bind_all("<Button-5>", self._on_wheel, add="+")
+
+    def _on_wheel(self, event):
+        try:
+            if not self.winfo_ismapped():
+                return
+            widget = self.winfo_containing(event.x_root, event.y_root)
+        except Exception:
+            return
+        node = widget
+        while node is not None:
+            if isinstance(node, (tk.Text, ttk.Treeview, tk.Listbox)):
+                return  # let scrollable children handle their own wheel
+            if node is self:
+                break
+            node = getattr(node, "master", None)
+        if node is not self:
+            return
+        first, last = self.canvas.yview()
+        if first <= 0.0 and last >= 1.0:
+            return
+        if getattr(event, "num", None) == 4:
+            step = -1
+        elif getattr(event, "num", None) == 5:
+            step = 1
+        else:
+            step = -1 if event.delta > 0 else 1
+            step *= max(1, abs(event.delta) // 120)
+        self.canvas.yview_scroll(step * 3, "units")
+
+
 # ================= Main Desktop UI =================
+
+
+# ================= Batch Pipeline Helpers =================
+
+PREFETCH_WORKERS = 2  # JDs prepared in parallel ahead of the one being sent
+_PDF_CONVERT_LOCK = threading.Lock()
+
+
+class _TaskCancelled(Exception):
+    """Raised inside a background preparation when the user pressed Stop."""
+
+
+class _TaskLog:
+    """
+    Buffers a JD's log lines while it is prepared in the background, then replays them (and
+    streams new ones live) once that JD becomes the current one, so the log stays in order.
+    """
+
+    def __init__(self, app):
+        self._app = app
+        self._lock = threading.Lock()
+        self._buffer: list[str] = []
+        self._status: str | None = None
+        self._live = False
+
+    def log(self, message: str) -> None:
+        with self._lock:
+            if not self._live:
+                self._buffer.append(message)
+                return
+            self._app._log(message)
+
+    def status(self, text: str) -> None:
+        with self._lock:
+            self._status = text
+            if self._live:
+                self._app._set_step_status(text)
+
+    def go_live(self) -> None:
+        with self._lock:
+            self._live = True
+            for message in self._buffer:
+                self._app._log(message)
+            self._buffer.clear()
+            if self._status:
+                self._app._set_step_status(self._status)
 
 
 class MedhAIApp:
@@ -2193,10 +3290,24 @@ class MedhAIApp:
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title(
-            "MedhAI | Intelligent Career Automation"
-        )
-        self.root.geometry("1320x960")
+        self.root.title("MedhAI — Intelligent Career Automation")
+        apply_modern_theme(self.root)
+
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        win_w = min(S(1440), int(screen_w * 0.92))
+        win_h = min(S(940), int(screen_h * 0.88))
+        pos_x = max(0, (screen_w - win_w) // 2)
+        pos_y = max(0, (screen_h - win_h) // 3)
+        self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+        self.root.minsize(min(S(1100), win_w), min(S(700), win_h))
+        self._app_icon = _make_app_icon(self.root)
+        if self._app_icon is not None:
+            try:
+                self.root.iconphoto(True, self._app_icon)
+            except Exception:
+                pass
+
         self.config = load_config()
         self._cancel_requested = False
         self._is_running = False
@@ -2204,467 +3315,467 @@ class MedhAIApp:
         self._current_step_text = "Ready"
         self._history_rows_cache = []
         self._active_provider_for_key_entry = self.config.get("ai_provider", "Google Gemini")
-        self._log_font_size = 10
+        self._log_font_size = 9
         self._inputs_collapsed = False
         self._popout_log_win = None
         self._popout_log_box = None
         self._secret_entries = []
+        self._nav_items = []
+        self._active_page = 0
+        self._pw_badges = {}
 
         self._build_ui()
         self._refresh_provider_and_model_selectors()
         self._refresh_sender_dropdowns()
         self._refresh_history_table()
+        self._update_run_mode_ui()
+        _apply_dark_titlebar(self.root)
 
     def _build_ui(self) -> None:
-        style = ttk.Style()
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
+        shell = tk.Frame(self.root, bg=PALETTE["bg"])
+        shell.pack(fill=tk.BOTH, expand=True)
 
-        main_frame = ttk.Frame(self.root, padding=6)
-        main_frame.pack(fill=tk.BOTH, expand=True)
+        self._build_sidebar(shell)
 
-        self.notebook = ttk.Notebook(main_frame)
+        content = ttk.Frame(shell, style="App.TFrame")
+        content.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self.notebook = ttk.Notebook(content, style="Hidden.TNotebook")
         self.notebook.pack(fill=tk.BOTH, expand=True)
 
-        # Tab 1: Main JD Submission & High-Visibility Live Timer Workspace
-        workspace_tab = ttk.Frame(self.notebook, padding=6)
-        self.notebook.add(workspace_tab, text="  1. MedhAI | Applications  ")
-
-        # Tab 2: Universal AI Providers/Models, Multi-Email & Prompt Rules
-        settings_tab = ttk.Frame(self.notebook, padding=8)
-        self.notebook.add(
-            settings_tab, text="  2. MedhAI | AI & Settings  "
-        )
-
-        # Tab 3: Sent Applications Tracker, Saved JD Reference & 1-Click Follow-Up
-        history_tab = ttk.Frame(self.notebook, padding=8)
-        self.notebook.add(
-            history_tab, text="  3. MedhAI | History & Follow-Ups  "
-        )
+        page_pad = (S(24), S(18), S(24), S(16))
+        workspace_tab = ttk.Frame(self.notebook, style="App.TFrame", padding=page_pad)
+        settings_tab = ttk.Frame(self.notebook, style="App.TFrame", padding=page_pad)
+        history_tab = ttk.Frame(self.notebook, style="App.TFrame", padding=page_pad)
+        self.notebook.add(workspace_tab, text="Applications")
+        self.notebook.add(settings_tab, text="AI & Settings")
+        self.notebook.add(history_tab, text="History & Follow-ups")
 
         self._build_workspace_tab(workspace_tab)
         self._build_settings_tab(settings_tab)
         self._build_history_tab(history_tab)
 
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self._set_nav_active(0)
+
+        # Keyboard shortcuts
+        self.root.bind_all("<Control-Key-1>", lambda _e: self._select_page(0))
+        self.root.bind_all("<Control-Key-2>", lambda _e: self._select_page(1))
+        self.root.bind_all("<Control-Key-3>", lambda _e: self._select_page(2))
+        self.root.bind_all(
+            "<Control-Return>", lambda _e: None if self._is_running else self._on_submit()
+        )
+        self.root.bind_all("<Control-s>", lambda _e: self._save_all_settings())
+
+    def _build_sidebar(self, parent) -> None:
+        P = PALETTE
+        side = tk.Frame(parent, bg=P["sidebar"], width=S(240))
+        side.pack(side=tk.LEFT, fill=tk.Y)
+        side.pack_propagate(False)
+        tk.Frame(parent, bg=P["border"], width=1).pack(side=tk.LEFT, fill=tk.Y)
+
+        brand = tk.Frame(side, bg=P["sidebar"])
+        brand.pack(fill=tk.X, padx=S(20), pady=(S(26), S(30)))
+        logo = tk.Canvas(
+            brand, width=S(38), height=S(38), bg=P["sidebar"], highlightthickness=0, bd=0
+        )
+        logo.pack(side=tk.LEFT)
+        _draw_rounded_rect(logo, 1, 1, S(38) - 1, S(38) - 1, S(11), fill=P["accent"], outline="")
+        logo.create_text(S(19), S(19), text="M", fill="#ffffff", font=FONTS["logo"])
+        words = tk.Frame(brand, bg=P["sidebar"])
+        words.pack(side=tk.LEFT, padx=(S(12), 0))
+        tk.Label(
+            words, text="MedhAI", font=FONTS["brand"], fg=P["text"], bg=P["sidebar"]
+        ).pack(anchor="w")
+        tk.Label(
+            words, text="Career automation", font=FONTS["small"], fg=P["text_muted"], bg=P["sidebar"]
+        ).pack(anchor="w")
+
+        tk.Label(
+            side, text="WORKSPACE", font=FONTS["caption"], fg=P["text_faint"], bg=P["sidebar"]
+        ).pack(anchor="w", padx=S(26), pady=(0, S(8)))
+
+        nav_spec = (
+            ("✦", "Applications", "Ctrl+1"),
+            ("⚙", "AI & Settings", "Ctrl+2"),
+            ("◷", "History & Follow-ups", "Ctrl+3"),
+        )
+        for idx, (glyph, label, shortcut) in enumerate(nav_spec):
+            item = tk.Frame(side, bg=P["sidebar"], cursor="hand2")
+            item.pack(fill=tk.X, padx=S(12), pady=S(2))
+            bar = tk.Frame(item, bg=P["sidebar"], width=S(3))
+            bar.pack(side=tk.LEFT, fill=tk.Y)
+            icon = tk.Label(
+                item, text=glyph, font=FONTS["nav_icon"], fg=P["text_muted"], bg=P["sidebar"], width=2
+            )
+            icon.pack(side=tk.LEFT, padx=(S(10), S(6)), pady=S(9))
+            lbl = tk.Label(
+                item, text=label, font=FONTS["ui"], fg=P["text_muted"], bg=P["sidebar"], anchor="w"
+            )
+            lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            Tooltip(lbl, shortcut)
+            for w in (item, bar, icon, lbl):
+                w.bind("<Button-1>", lambda _e, i=idx: self._select_page(i))
+                w.bind("<Enter>", lambda _e, i=idx: self._hover_nav(i, True))
+                w.bind("<Leave>", lambda _e, i=idx: self._hover_nav(i, False))
+            self._nav_items.append({"frame": item, "bar": bar, "icon": icon, "label": lbl})
+
+        foot = tk.Frame(
+            side, bg=P["surface"], highlightthickness=1, highlightbackground=P["border"]
+        )
+        foot.pack(side=tk.BOTTOM, fill=tk.X, padx=S(14), pady=S(16))
+        inner = tk.Frame(foot, bg=P["surface"])
+        inner.pack(fill=tk.X, padx=S(14), pady=S(12))
+        tk.Label(
+            inner, text="AI ENGINE", font=FONTS["caption"], fg=P["text_faint"], bg=P["surface"]
+        ).pack(anchor="w")
+        self.engine_status_var = tk.StringVar(value="")
+        tk.Label(
+            inner,
+            textvariable=self.engine_status_var,
+            font=FONTS["small"],
+            fg=P["text"],
+            bg=P["surface"],
+            justify=tk.LEFT,
+            anchor="w",
+            wraplength=S(180),
+        ).pack(anchor="w", fill=tk.X, pady=(S(4), S(10)))
+        self.mode_status_label = tk.Label(
+            inner, text="", font=FONTS["small_bold"], bg=P["surface"], fg=P["success"], anchor="w"
+        )
+        self.mode_status_label.pack(anchor="w")
+
+    def _hover_nav(self, idx: int, hovering: bool) -> None:
+        if idx == self._active_page or idx >= len(self._nav_items):
+            return
+        color = PALETTE["sidebar_hover"] if hovering else PALETTE["sidebar"]
+        item = self._nav_items[idx]
+        for key in ("frame", "bar", "icon", "label"):
+            item[key].configure(bg=color)
+
+    def _set_nav_active(self, idx: int) -> None:
+        P = PALETTE
+        self._active_page = idx
+        for i, item in enumerate(self._nav_items):
+            active = i == idx
+            bg = P["sidebar_active"] if active else P["sidebar"]
+            for key in ("frame", "icon", "label"):
+                item[key].configure(bg=bg)
+            item["bar"].configure(bg=P["accent"] if active else bg)
+            item["icon"].configure(fg=P["accent_text"] if active else P["text_muted"])
+            item["label"].configure(
+                fg=P["text"] if active else P["text_muted"],
+                font=FONTS["ui_bold"] if active else FONTS["ui"],
+            )
+
+    def _select_page(self, idx: int) -> None:
+        try:
+            self.notebook.select(idx)
+        except Exception:
+            pass
+
+    def _page_header(self, parent, title: str, subtitle: str = "", subtitle_var=None):
+        """Create a page title row and return the right-hand frame for page actions."""
+        hdr = ttk.Frame(parent, style="App.TFrame")
+        hdr.pack(fill=tk.X, pady=(0, S(14)))
+        actions = ttk.Frame(hdr, style="App.TFrame")
+        actions.pack(side=tk.RIGHT, anchor="s", padx=(S(20), 0))
+        left = ttk.Frame(hdr, style="App.TFrame")
+        left.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Label(left, text=title, style="PageTitle.TLabel").pack(anchor="w")
+        if subtitle_var is not None:
+            ttk.Label(left, textvariable=subtitle_var, style="PageSub.TLabel").pack(anchor="w", pady=(S(2), 0))
+        elif subtitle:
+            ttk.Label(left, text=subtitle, style="PageSub.TLabel").pack(anchor="w", pady=(S(2), 0))
+        return actions
+
+    def _themed_toplevel(self, title: str, width: int, height: int, modal: bool = False) -> tk.Toplevel:
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.configure(bg=PALETTE["bg"])
+        w, h = S(width), S(height)
+        try:
+            self.root.update_idletasks()
+            rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+            rw, rh = self.root.winfo_width(), self.root.winfo_height()
+            x = max(0, rx + (rw - w) // 2)
+            y = max(0, ry + (rh - h) // 3)
+            win.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            win.geometry(f"{w}x{h}")
+        if modal:
+            win.transient(self.root)
+            win.grab_set()
+        _apply_dark_titlebar(win)
+        return win
+
+    def _update_sidebar_status(self) -> None:
+        if not hasattr(self, "engine_status_var") or not hasattr(self, "provider_var"):
+            return
+        prov = self.provider_var.get()
+        short_prov = prov.split(" (")[0]
+        mod = self.model_var.get().strip() if hasattr(self, "model_var") else ""
+        self.engine_status_var.set(f"{short_prov}\n{mod or 'default model'}")
+        if hasattr(self, "dry_run_var") and self.dry_run_var.get():
+            self.mode_status_label.configure(text="●  Preview mode (dry run)", fg=PALETTE["warning"])
+        else:
+            self.mode_status_label.configure(text="●  Live sending", fg=PALETTE["success"])
+
+    def _update_run_mode_ui(self) -> None:
+        if hasattr(self, "submit_btn"):
+            self.submit_btn.configure(
+                text="Generate preview" if self.dry_run_var.get() else "Generate & send"
+            )
+        self._update_sidebar_status()
 
     def _on_tab_changed(self, _event=None) -> None:
         try:
             current_tab = self.notebook.index(self.notebook.select())
-            if current_tab == 2:
-                self._refresh_history_table()
         except Exception:
-            pass
+            return
+        self._set_nav_active(current_tab)
+        if current_tab == 2:
+            self._refresh_history_table()
+
+    def _build_jd_card(self, parent, column: int, title: str, badge: str, prefix: str) -> dict:
+        card = make_card(parent, title=title)
+        card.grid(row=0, column=column, sticky="nsew", padx=(0, S(8)) if column == 0 else (S(8), 0))
+        ttk.Label(card.actions, text=badge, style="Badge.TLabel").pack(side=tk.RIGHT)
+
+        body = card.body
+        body.columnconfigure(1, weight=1)
+
+        ttk.Label(body, text="Send from", style="Field.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, S(12)), pady=S(4)
+        )
+        sender_var = tk.StringVar()
+        sender_combo = ttk.Combobox(body, textvariable=sender_var, state="readonly")
+        sender_combo.grid(row=0, column=1, columnspan=2, sticky="ew", pady=S(4))
+
+        ttk.Label(body, text="Resume", style="Field.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, S(12)), pady=S(4)
+        )
+        resume_key = f"{prefix}_resume_path"
+        resume_var = tk.StringVar(value=self.config.get(resume_key, ""))
+        ttk.Entry(body, textvariable=resume_var).grid(row=1, column=1, sticky="ew", pady=S(4))
+        ttk.Button(
+            body,
+            text="Browse…",
+            style="Small.TButton",
+            command=lambda: self._browse_resume(resume_var, resume_key),
+        ).grid(row=1, column=2, sticky="e", padx=(S(8), 0), pady=S(4))
+
+        ttk.Label(body, text="Note to AI", style="Field.TLabel").grid(
+            row=2, column=0, sticky="w", padx=(0, S(12)), pady=S(4)
+        )
+        note_var = tk.StringVar()
+        note_entry = ttk.Entry(body, textvariable=note_var)
+        note_entry.grid(row=2, column=1, columnspan=2, sticky="ew", pady=S(4))
+        Tooltip(note_entry, "Optional extra instruction for this batch, e.g. “emphasise Kafka and AWS”.")
+
+        opts = ttk.Frame(body)
+        opts.grid(row=3, column=0, columnspan=3, sticky="w", pady=(S(8), S(6)))
+        tailor_var = tk.BooleanVar(value=self.config.get(f"tailor_{prefix}_resume", False))
+        pdf_var = tk.BooleanVar(value=self.config.get(f"convert_{prefix}_pdf", False))
+        sig_var = tk.BooleanVar(value=self.config.get(f"append_{prefix}_sig", True))
+        tailor_cb = ttk.Checkbutton(opts, text="Tailor resume", variable=tailor_var)
+        tailor_cb.pack(side=tk.LEFT, padx=(0, S(18)))
+        Tooltip(tailor_cb, "Edit skills & bullet points in a copy of your .docx resume to match the JD.\n"
+                           "Years of experience, titles, clients and dates stay locked.")
+        ttk.Checkbutton(opts, text="Attach as PDF", variable=pdf_var).pack(side=tk.LEFT, padx=(0, S(18)))
+        ttk.Checkbutton(opts, text="Append signature", variable=sig_var).pack(side=tk.LEFT)
+
+        jd_head = ttk.Frame(body)
+        jd_head.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(S(6), S(4)))
+        ttk.Label(jd_head, text="Job description(s)", style="Field.TLabel").pack(side=tk.LEFT)
+        ttk.Label(jd_head, text="Separate multiple JDs with a line of ===", style="FieldHint.TLabel").pack(
+            side=tk.RIGHT
+        )
+
+        jd_box = ModernText(body, height=4, mono=True)
+        jd_box.grid(row=5, column=0, columnspan=3, sticky="nsew")
+        body.rowconfigure(5, weight=1)
+
+        return {
+            "sender_var": sender_var,
+            "sender_combo": sender_combo,
+            "resume_var": resume_var,
+            "note_var": note_var,
+            "tailor_var": tailor_var,
+            "pdf_var": pdf_var,
+            "sig_var": sig_var,
+            "jd_text": jd_box.text,
+        }
 
     def _build_workspace_tab(self, parent: ttk.Frame) -> None:
-        # ================= Quick Top AI Provider & Model Selector Bar =================
-        ai_bar = ttk.LabelFrame(
+        actions = self._page_header(
             parent,
-            text=" MedhAI Intelligence Engine | Select AI Provider & Model ",
-            padding=4,
+            "Applications",
+            "Paste job descriptions, tailor with AI, review and send.",
         )
-        ai_bar.pack(fill=tk.X, pady=(0, 4))
 
-        ttk.Label(ai_bar, text="AI Provider:").pack(side=tk.LEFT)
-        self.provider_var = tk.StringVar(
-            value=self.config.get("ai_provider", "Google Gemini")
-        )
+        # ---- Engine selector (header) ----
+        ttk.Label(actions, text="Provider", style="AppMuted.TLabel").pack(side=tk.LEFT, padx=(0, S(6)))
+        self.provider_var = tk.StringVar(value=self.config.get("ai_provider", "Google Gemini"))
         self.ws_provider_combo = ttk.Combobox(
-            ai_bar,
+            actions,
             textvariable=self.provider_var,
             values=list(AI_PROVIDERS.keys()),
             state="readonly",
-            width=28,
+            width=26,
         )
-        self.ws_provider_combo.pack(side=tk.LEFT, padx=(6, 12))
+        self.ws_provider_combo.pack(side=tk.LEFT, padx=(0, S(14)))
         self.ws_provider_combo.bind("<<ComboboxSelected>>", self._on_provider_changed)
 
-        ttk.Label(ai_bar, text="AI Model (Select or Type):").pack(side=tk.LEFT)
+        ttk.Label(actions, text="Model", style="AppMuted.TLabel").pack(side=tk.LEFT, padx=(0, S(6)))
         self.model_var = tk.StringVar(
-            value=self.config.get("provider_models", {}).get(
-                self.provider_var.get(), "gemini-3.8-flash"
-            )
+            value=self.config.get("provider_models", {}).get(self.provider_var.get(), "gemini-3.8-flash")
         )
-        self.ws_model_combo = ttk.Combobox(
-            ai_bar,
-            textvariable=self.model_var,
-            width=32,
+        self.ws_model_combo = ttk.Combobox(actions, textvariable=self.model_var, width=28)
+        self.ws_model_combo.pack(side=tk.LEFT)
+        for seq in ("<<ComboboxSelected>>", "<Return>", "<FocusOut>"):
+            self.ws_model_combo.bind(seq, self._on_model_changed)
+        refresh_btn = ttk.Button(
+            actions, text="↻", width=3, style="Ghost.TButton", command=self._fetch_live_models_clicked
         )
-        self.ws_model_combo.pack(side=tk.LEFT, padx=(6, 8))
-        self.ws_model_combo.bind("<<ComboboxSelected>>", self._on_model_changed)
+        refresh_btn.pack(side=tk.LEFT, padx=(S(6), 0))
+        Tooltip(refresh_btn, "Fetch the live model list for this provider")
 
-        ttk.Button(
-            ai_bar,
-            text="🔄 Fetch Live Models",
-            command=self._fetch_live_models_clicked,
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        self.cross_fallback_var = tk.BooleanVar(value=self.config.get("cross_provider_fallback", True))
 
-        self.cross_fallback_var = tk.BooleanVar(
-            value=self.config.get("cross_provider_fallback", True)
-        )
-        ttk.Checkbutton(
-            ai_bar,
-            text="Auto-Failover Across Backup Models",
-            variable=self.cross_fallback_var,
-        ).pack(side=tk.LEFT)
-
-        # ================= Resizable Split Workspace (Priority Given to Live Timer & Log) =================
+        # ---- Resizable split: inputs on top, run console below ----
         self.workspace_paned = ttk.PanedWindow(parent, orient=tk.VERTICAL)
         self.workspace_paned.pack(fill=tk.BOTH, expand=True)
 
-        # --- TOP PANE (Weight=1): Compact C2C & W2 Input Deck ---
-        self.top_inputs_container = ttk.Frame(self.workspace_paned)
+        self.top_inputs_container = ttk.Frame(self.workspace_paned, style="App.TFrame")
         self.workspace_paned.add(self.top_inputs_container, weight=1)
 
-        columns_frame = ttk.Frame(self.top_inputs_container)
+        columns_frame = ttk.Frame(self.top_inputs_container, style="App.TFrame")
         columns_frame.pack(fill=tk.BOTH, expand=True)
-        columns_frame.columnconfigure(0, weight=1)
-        columns_frame.columnconfigure(1, weight=1)
+        columns_frame.columnconfigure(0, weight=1, uniform="jd")
+        columns_frame.columnconfigure(1, weight=1, uniform="jd")
         columns_frame.rowconfigure(0, weight=1)
 
-        # Left Panel: C2C Input
-        c2c_frame = ttk.LabelFrame(
-            columns_frame, text=" Input 1: C2C (Corp-to-Corp) JD & Info ", padding=6
-        )
-        c2c_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        c2c = self._build_jd_card(columns_frame, 0, "Contract role", "C2C", "c2c")
+        self.c2c_sender_choice_var = c2c["sender_var"]
+        self.c2c_sender_combo = c2c["sender_combo"]
+        self.c2c_resume_var = c2c["resume_var"]
+        self.c2c_note_var = c2c["note_var"]
+        self.tailor_c2c_var = c2c["tailor_var"]
+        self.convert_c2c_pdf_var = c2c["pdf_var"]
+        self.append_c2c_sig_var = c2c["sig_var"]
+        self.c2c_jd_text = c2c["jd_text"]
 
-        c2c_top_row = ttk.Frame(c2c_frame)
-        c2c_top_row.pack(fill=tk.X, pady=(0, 3))
-        ttk.Label(c2c_top_row, text="From Email:").pack(side=tk.LEFT)
-        self.c2c_sender_choice_var = tk.StringVar()
-        self.c2c_sender_combo = ttk.Combobox(
-            c2c_top_row, textvariable=self.c2c_sender_choice_var, state="readonly", width=26
-        )
-        self.c2c_sender_combo.pack(side=tk.LEFT, padx=(4, 8))
+        w2 = self._build_jd_card(columns_frame, 1, "Full-time role", "W2 / FT", "w2")
+        self.w2_sender_choice_var = w2["sender_var"]
+        self.w2_sender_combo = w2["sender_combo"]
+        self.w2_resume_var = w2["resume_var"]
+        self.w2_note_var = w2["note_var"]
+        self.tailor_w2_var = w2["tailor_var"]
+        self.convert_w2_pdf_var = w2["pdf_var"]
+        self.append_w2_sig_var = w2["sig_var"]
+        self.w2_jd_text = w2["jd_text"]
 
-        ttk.Label(c2c_top_row, text="Resume:").pack(side=tk.LEFT)
-        self.c2c_resume_var = tk.StringVar(value=self.config.get("c2c_resume_path", ""))
-        ttk.Entry(c2c_top_row, textvariable=self.c2c_resume_var).pack(
-            side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 4)
-        )
-        ttk.Button(
-            c2c_top_row,
-            text="Browse...",
-            width=9,
-            command=lambda: self._browse_resume(self.c2c_resume_var, "c2c_resume_path"),
-        ).pack(side=tk.LEFT)
+        # ---- Run panel ----
+        self.bottom_monitor_container = ttk.Frame(self.workspace_paned, style="App.TFrame")
+        self.workspace_paned.add(self.bottom_monitor_container, weight=1)
 
-        c2c_opts = ttk.Frame(c2c_frame)
-        c2c_opts.pack(fill=tk.X, pady=(0, 3))
-        self.tailor_c2c_var = tk.BooleanVar(value=self.config.get("tailor_c2c_resume", False))
-        ttk.Checkbutton(
-            c2c_opts,
-            text="Tailor Skills & Points (80%+ Match)",
-            variable=self.tailor_c2c_var,
-        ).pack(side=tk.LEFT, padx=(0, 6))
+        run_card = make_card(self.bottom_monitor_container)
+        run_card.pack(fill=tk.BOTH, expand=True)
+        body = run_card.body
 
-        self.convert_c2c_pdf_var = tk.BooleanVar(
-            value=self.config.get("convert_c2c_pdf", False)
-        )
-        ttk.Checkbutton(
-            c2c_opts,
-            text=".PDF",
-            variable=self.convert_c2c_pdf_var,
-        ).pack(side=tk.LEFT, padx=(0, 6))
+        top = ttk.Frame(body)
+        top.pack(fill=tk.X)
 
-        self.append_c2c_sig_var = tk.BooleanVar(
-            value=self.config.get("append_c2c_sig", True)
-        )
-        ttk.Checkbutton(
-            c2c_opts,
-            text="C2C Sig",
-            variable=self.append_c2c_sig_var,
-        ).pack(side=tk.LEFT, padx=(0, 8))
-
-        ttk.Label(c2c_opts, text="Note:").pack(side=tk.LEFT)
-        self.c2c_note_var = tk.StringVar()
-        ttk.Entry(c2c_opts, textvariable=self.c2c_note_var).pack(
-            side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0)
-        )
-
-        ttk.Label(
-            c2c_frame,
-            text="Paste C2C JD(s) below (Separate multiple JDs with ===):",
-        ).pack(anchor="w")
-        self.c2c_jd_text = scrolledtext.ScrolledText(
-            c2c_frame, wrap=tk.WORD, height=5, font=("Consolas", 10)
-        )
-        self.c2c_jd_text.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
-
-        # Right Panel: W2 / Full-Time Input
-        w2_frame = ttk.LabelFrame(
-            columns_frame, text=" Input 2: W2 / Full-Time JD & Info ", padding=6
-        )
-        w2_frame.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-
-        w2_top_row = ttk.Frame(w2_frame)
-        w2_top_row.pack(fill=tk.X, pady=(0, 3))
-        ttk.Label(w2_top_row, text="From Email:").pack(side=tk.LEFT)
-        self.w2_sender_choice_var = tk.StringVar()
-        self.w2_sender_combo = ttk.Combobox(
-            w2_top_row, textvariable=self.w2_sender_choice_var, state="readonly", width=26
-        )
-        self.w2_sender_combo.pack(side=tk.LEFT, padx=(4, 8))
-
-        ttk.Label(w2_top_row, text="Resume:").pack(side=tk.LEFT)
-        self.w2_resume_var = tk.StringVar(value=self.config.get("w2_resume_path", ""))
-        ttk.Entry(w2_top_row, textvariable=self.w2_resume_var).pack(
-            side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 4)
-        )
-        ttk.Button(
-            w2_top_row,
-            text="Browse...",
-            width=9,
-            command=lambda: self._browse_resume(self.w2_resume_var, "w2_resume_path"),
-        ).pack(side=tk.LEFT)
-
-        w2_opts = ttk.Frame(w2_frame)
-        w2_opts.pack(fill=tk.X, pady=(0, 3))
-        self.tailor_w2_var = tk.BooleanVar(value=self.config.get("tailor_w2_resume", False))
-        ttk.Checkbutton(
-            w2_opts,
-            text="Tailor Skills & Points (80%+ Match)",
-            variable=self.tailor_w2_var,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-
-        self.convert_w2_pdf_var = tk.BooleanVar(
-            value=self.config.get("convert_w2_pdf", False)
-        )
-        ttk.Checkbutton(
-            w2_opts,
-            text=".PDF",
-            variable=self.convert_w2_pdf_var,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-
-        self.append_w2_sig_var = tk.BooleanVar(
-            value=self.config.get("append_w2_sig", True)
-        )
-        ttk.Checkbutton(
-            w2_opts,
-            text="W2 Sig",
-            variable=self.append_w2_sig_var,
-        ).pack(side=tk.LEFT, padx=(0, 8))
-
-        ttk.Label(w2_opts, text="Note:").pack(side=tk.LEFT)
-        self.w2_note_var = tk.StringVar()
-        ttk.Entry(w2_opts, textvariable=self.w2_note_var).pack(
-            side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0)
-        )
-
-        ttk.Label(
-            w2_frame,
-            text="Paste W2 / Full-Time JD(s) below (Separate multiple JDs with ===):",
-        ).pack(anchor="w")
-        self.w2_jd_text = scrolledtext.ScrolledText(
-            w2_frame, wrap=tk.WORD, height=5, font=("Consolas", 10)
-        )
-        self.w2_jd_text.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
-
-        # --- BOTTOM PANE (Weight=3): High-Visibility Live Timer HUD & Priority Console ---
-        self.bottom_monitor_container = ttk.Frame(self.workspace_paned)
-        self.workspace_paned.add(self.bottom_monitor_container, weight=3)
-
-        # Action Controls + Prominent Live Timer HUD
-        hud_outer = tk.Frame(
-            self.bottom_monitor_container,
-            bg="#0f172a",
-            highlightbackground="#334155",
-            highlightthickness=1,
-            padx=10,
-            pady=6,
-        )
-        hud_outer.pack(fill=tk.X, pady=(4, 4))
-
-        # Left side: Big Digital Live Timer Badge + Live Step Status
-        self.big_timer_var = tk.StringVar(value="⏱ 00.0s")
+        self.big_timer_var = tk.StringVar(value="00.0s")
         self.big_timer_label = tk.Label(
-            hud_outer,
+            top,
             textvariable=self.big_timer_var,
-            font=("Consolas", 16, "bold"),
-            fg="#38bdf8",
-            bg="#1e293b",
-            padx=12,
-            pady=3,
+            font=FONTS["timer"],
+            fg=PALETTE["accent_text"],
+            bg=PALETTE["surface"],
         )
-        self.big_timer_label.pack(side=tk.LEFT, padx=(0, 12))
+        self.big_timer_label.pack(side=tk.LEFT, padx=(0, S(16)))
 
-        self.status_label_var = tk.StringVar(
-            value="🟢 Ready — Paste JD(s) and click Fast Submit"
+        # Buttons are packed (right side) before the status column so they never get squeezed.
+        self.submit_btn = ttk.Button(
+            top, text="Generate & send", style="Accent.TButton", command=self._on_submit
         )
-        self.status_banner_label = tk.Label(
-            hud_outer,
-            textvariable=self.status_label_var,
-            font=("Segoe UI", 11, "bold"),
-            fg="#f8fafc",
-            bg="#0f172a",
-            anchor="w",
+        self.submit_btn.pack(side=tk.RIGHT)
+        Tooltip(self.submit_btn, "Ctrl+Enter")
+        self.cancel_btn = ttk.Button(
+            top, text="Stop", style="Danger.TButton", command=self._on_cancel, state=tk.DISABLED
         )
-        self.status_banner_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        # Right side of HUD: Primary Submit / Stop / View Controls
-        self.submit_btn = tk.Button(
-            hud_outer,
-            text="⚡ Fast Submit & Auto-Send",
-            command=self._on_submit,
-            font=("Segoe UI", 10, "bold"),
-            fg="#0f172a",
-            bg="#4ade80",
-            activebackground="#22c55e",
-            relief=tk.FLAT,
-            padx=12,
-            pady=3,
-            cursor="hand2",
+        self.cancel_btn.pack(side=tk.RIGHT, padx=(0, S(8)))
+        self.toggle_inputs_btn = ttk.Button(
+            top, text="Expand log", style="CardGhost.TButton", command=self._toggle_maximize_live_view
         )
-        self.submit_btn.pack(side=tk.RIGHT, padx=(6, 0))
-
-        self.cancel_btn = tk.Button(
-            hud_outer,
-            text="🛑 Stop",
-            command=self._on_cancel,
-            font=("Segoe UI", 9, "bold"),
-            fg="#ffffff",
-            bg="#ef4444",
-            activebackground="#dc2626",
-            relief=tk.FLAT,
-            padx=10,
-            pady=3,
-            state=tk.DISABLED,
+        self.toggle_inputs_btn.pack(side=tk.RIGHT, padx=(0, S(8)))
+        popout_btn = ttk.Button(
+            top, text="Pop out", style="CardGhost.TButton", command=self._open_popout_monitor
         )
-        self.cancel_btn.pack(side=tk.RIGHT, padx=4)
+        popout_btn.pack(side=tk.RIGHT, padx=(0, S(8)))
+        Tooltip(popout_btn, "Open the live log in its own window (e.g. on a second monitor)")
 
-        self.toggle_inputs_btn = tk.Button(
-            hud_outer,
-            text="🔼 Maximize Live View",
-            command=self._toggle_maximize_live_view,
-            font=("Segoe UI", 9, "bold"),
-            fg="#0f172a",
-            bg="#38bdf8",
-            activebackground="#0284c7",
-            relief=tk.FLAT,
-            padx=8,
-            pady=3,
-            cursor="hand2",
+        status_col = ttk.Frame(top)
+        status_col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, S(16)))
+        self.status_label_var = tk.StringVar(value="Ready — paste a job description and press Generate")
+        self.status_banner_label = ttk.Label(status_col, textvariable=self.status_label_var, style="Status.TLabel")
+        self.status_banner_label.pack(anchor="w", fill=tk.X)
+        self.status_banner_label.bind(
+            "<Configure>", lambda e: self.status_banner_label.configure(wraplength=max(S(120), e.width))
         )
-        self.toggle_inputs_btn.pack(side=tk.RIGHT, padx=4)
-
-        tk.Button(
-            hud_outer,
-            text="🪟 Pop-Out Monitor",
-            command=self._open_popout_monitor,
-            font=("Segoe UI", 9),
-            fg="#e2e8f0",
-            bg="#334155",
-            activebackground="#475569",
-            activeforeground="#ffffff",
-            relief=tk.FLAT,
-            padx=8,
-            pady=3,
-            cursor="hand2",
-        ).pack(side=tk.RIGHT, padx=4)
-
-        # Secondary Quick-Toggle Strip
-        sub_bar = ttk.Frame(self.bottom_monitor_container)
-        sub_bar.pack(fill=tk.X, pady=(0, 3))
-
-        self.dry_run_var = tk.BooleanVar(value=self.config.get("dry_run", False))
-        ttk.Checkbutton(
-            sub_bar,
-            text="Preview Only (Dry Run)",
-            variable=self.dry_run_var,
-        ).pack(side=tk.LEFT, padx=(0, 10))
-
-        self.review_popup_var = tk.BooleanVar(
-            value=self.config.get("review_before_send", False)
-        )
-        ttk.Checkbutton(
-            sub_bar,
-            text="Quick Edit Popup Before Send",
-            variable=self.review_popup_var,
-        ).pack(side=tk.LEFT, padx=(0, 10))
-
-        self.dup_guard_var = tk.BooleanVar(
-            value=self.config.get("duplicate_guard", True)
-        )
-        ttk.Checkbutton(
-            sub_bar,
-            text="Warn on Duplicate Recruiter Email",
-            variable=self.dup_guard_var,
-        ).pack(side=tk.LEFT, padx=(0, 10))
-
-        ttk.Button(
-            sub_bar,
-            text="Clear JDs",
-            command=self._clear_jds,
-        ).pack(side=tk.LEFT, padx=4)
-
-        ttk.Button(
-            sub_bar,
-            text="🧹 Clear Console",
-            command=self._clear_log_box,
-        ).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(
-            sub_bar,
-            text="🔍 Text +",
-            width=8,
-            command=lambda: self._adjust_log_font(1),
-        ).pack(side=tk.RIGHT, padx=2)
-        ttk.Button(
-            sub_bar,
-            text="🔍 Text -",
-            width=8,
-            command=lambda: self._adjust_log_font(-1),
-        ).pack(side=tk.RIGHT, padx=2)
-
         self.progress_bar = ttk.Progressbar(
-            sub_bar, mode="indeterminate", length=180
+            status_col, mode="determinate", value=0, style="Accent.Horizontal.TProgressbar"
         )
-        self.progress_bar.pack(side=tk.RIGHT, padx=(8, 8))
+        self.progress_bar.pack(fill=tk.X, pady=(S(6), 0))
 
-        # ================= Large Priority Live Step-by-Step Timer & Output Console =================
-        log_frame = ttk.LabelFrame(
-            self.bottom_monitor_container,
-            text=" Live Step-by-Step Timer, Skill Additions/Updates & Email Status Console (Drag Splitter Above or Click 'Maximize Live View') ",
-            padding=6,
-        )
-        log_frame.pack(fill=tk.BOTH, expand=True)
+        ttk.Separator(body).pack(fill=tk.X, pady=S(10))
 
-        self.log_box = scrolledtext.ScrolledText(
-            log_frame,
-            wrap=tk.WORD,
-            height=18,
-            font=("Consolas", self._log_font_size),
-            bg="#0b1120",
-            fg="#e2e8f0",
-            insertbackground="#ffffff",
-            selectbackground="#1e40af",
-            state=tk.DISABLED,
+        opts = ttk.Frame(body)
+        opts.pack(fill=tk.X)
+        self.dry_run_var = tk.BooleanVar(value=self.config.get("dry_run", False))
+        self.review_popup_var = tk.BooleanVar(value=self.config.get("review_before_send", False))
+        self.dup_guard_var = tk.BooleanVar(value=self.config.get("duplicate_guard", True))
+        ttk.Checkbutton(opts, text="Preview only (dry run)", variable=self.dry_run_var).pack(
+            side=tk.LEFT, padx=(0, S(18))
         )
-        self.log_box.pack(fill=tk.BOTH, expand=True)
+        ttk.Checkbutton(opts, text="Review before sending", variable=self.review_popup_var).pack(
+            side=tk.LEFT, padx=(0, S(18))
+        )
+        ttk.Checkbutton(opts, text="Warn on duplicate recruiter", variable=self.dup_guard_var).pack(
+            side=tk.LEFT, padx=(0, S(18))
+        )
+        fallback_cb = ttk.Checkbutton(opts, text="Provider failover", variable=self.cross_fallback_var)
+        fallback_cb.pack(side=tk.LEFT)
+        Tooltip(fallback_cb, "If the selected provider fails, try other providers that have an API key saved")
+        self.dry_run_var.trace_add("write", lambda *_: self._update_run_mode_ui())
+
+        ttk.Button(opts, text="A+", width=3, style="SmallGhost.TButton",
+                   command=lambda: self._adjust_log_font(1)).pack(side=tk.RIGHT)
+        ttk.Button(opts, text="A−", width=3, style="SmallGhost.TButton",
+                   command=lambda: self._adjust_log_font(-1)).pack(side=tk.RIGHT, padx=(0, S(4)))
+        ttk.Button(opts, text="Clear log", style="SmallGhost.TButton",
+                   command=self._clear_log_box).pack(side=tk.RIGHT, padx=(0, S(8)))
+        ttk.Button(opts, text="Clear JDs", style="SmallGhost.TButton",
+                   command=self._clear_jds).pack(side=tk.RIGHT, padx=(0, S(6)))
+
+        console = ModernText(body, height=6, console=True, readonly=True)
+        console.pack(fill=tk.BOTH, expand=True, pady=(S(10), 0))
+        self.log_box = console.text
         self._configure_log_tags(self.log_box)
 
-    def _configure_log_tags(self, text_widget: scrolledtext.ScrolledText) -> None:
+    def _configure_log_tags(self, text_widget: tk.Text) -> None:
         f_sz = self._log_font_size
-        text_widget.tag_configure(
-            "header", foreground="#38bdf8", font=("Consolas", f_sz, "bold")
-        )
-        text_widget.tag_configure(
-            "success", foreground="#4ade80", font=("Consolas", f_sz, "bold")
-        )
-        text_widget.tag_configure(
-            "step", foreground="#fde047", font=("Consolas", f_sz, "bold")
-        )
-        text_widget.tag_configure(
-            "skill_edit", foreground="#c084fc", font=("Consolas", f_sz)
-        )
-        text_widget.tag_configure(
-            "warn", foreground="#fb923c", font=("Consolas", f_sz, "bold")
-        )
-        text_widget.tag_configure(
-            "error", foreground="#f87171", font=("Consolas", f_sz, "bold")
-        )
-        text_widget.tag_configure(
-            "normal", foreground="#e2e8f0", font=("Consolas", f_sz)
-        )
+        mono = FONTS.get("mono_family", "Consolas")
+        text_widget.configure(font=(mono, f_sz))
+        text_widget.tag_configure("header", foreground="#a5b4fc", font=(mono, f_sz, "bold"))
+        text_widget.tag_configure("success", foreground="#34d399", font=(mono, f_sz, "bold"))
+        text_widget.tag_configure("step", foreground="#fcd34d", font=(mono, f_sz))
+        text_widget.tag_configure("skill_edit", foreground="#c4b5fd", font=(mono, f_sz))
+        text_widget.tag_configure("warn", foreground="#fb923c", font=(mono, f_sz, "bold"))
+        text_widget.tag_configure("error", foreground="#f87171", font=(mono, f_sz, "bold"))
+        text_widget.tag_configure("normal", foreground="#cbd5e1", font=(mono, f_sz))
 
     def _classify_log_tag(self, message: str) -> str:
         s = message.strip()
@@ -2683,11 +3794,9 @@ class MedhAIApp:
         return "normal"
 
     def _adjust_log_font(self, delta: int) -> None:
-        self._log_font_size = max(8, min(16, self._log_font_size + delta))
-        self.log_box.configure(font=("Consolas", self._log_font_size))
+        self._log_font_size = max(8, min(18, self._log_font_size + delta))
         self._configure_log_tags(self.log_box)
         if self._popout_log_box is not None and self._popout_log_box.winfo_exists():
-            self._popout_log_box.configure(font=("Consolas", self._log_font_size))
             self._configure_log_tags(self._popout_log_box)
 
     def _clear_log_box(self) -> None:
@@ -2700,24 +3809,17 @@ class MedhAIApp:
             self._popout_log_box.configure(state=tk.DISABLED)
 
     def _toggle_maximize_live_view(self) -> None:
-        if not self._inputs_collapsed:
-            try:
+        try:
+            if not self._inputs_collapsed:
                 self.workspace_paned.forget(self.top_inputs_container)
                 self._inputs_collapsed = True
-                self.toggle_inputs_btn.configure(
-                    text="🔽 Show JD Input Boxes", bg="#facc15"
-                )
-            except Exception:
-                pass
-        else:
-            try:
+                self.toggle_inputs_btn.configure(text="Show inputs")
+            else:
                 self.workspace_paned.insert(0, self.top_inputs_container, weight=1)
                 self._inputs_collapsed = False
-                self.toggle_inputs_btn.configure(
-                    text="🔼 Maximize Live View", bg="#38bdf8"
-                )
-            except Exception:
-                pass
+                self.toggle_inputs_btn.configure(text="Expand log")
+        except Exception:
+            pass
 
     def _open_popout_monitor(self) -> None:
         if self._popout_log_win is not None and self._popout_log_win.winfo_exists():
@@ -2725,378 +3827,326 @@ class MedhAIApp:
             self._popout_log_win.focus_force()
             return
 
-        win = tk.Toplevel(self.root)
-        win.title("⏱ Live Timer & Step-by-Step Execution Monitor (Full Screen / Second Monitor View)")
-        win.geometry("1080x760")
+        P = PALETTE
+        win = self._themed_toplevel("MedhAI — Live monitor", 1080, 760)
         self._popout_log_win = win
 
-        top_hud = tk.Frame(win, bg="#0f172a", padx=14, pady=10)
-        top_hud.pack(fill=tk.X)
+        frame = ttk.Frame(win, style="App.TFrame", padding=S(18))
+        frame.pack(fill=tk.BOTH, expand=True)
 
+        card = make_card(frame)
+        card.pack(fill=tk.BOTH, expand=True)
+        top = ttk.Frame(card.body)
+        top.pack(fill=tk.X, pady=(0, S(12)))
         tk.Label(
-            top_hud,
-            textvariable=self.big_timer_var,
-            font=("Consolas", 20, "bold"),
-            fg="#38bdf8",
-            bg="#1e293b",
-            padx=14,
-            pady=4,
-        ).pack(side=tk.LEFT, padx=(0, 16))
-
-        tk.Label(
-            top_hud,
-            textvariable=self.status_label_var,
-            font=("Segoe UI", 12, "bold"),
-            fg="#f8fafc",
-            bg="#0f172a",
-            anchor="w",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        pop_box = scrolledtext.ScrolledText(
-            win,
-            wrap=tk.WORD,
-            font=("Consolas", self._log_font_size + 1),
-            bg="#0b1120",
-            fg="#e2e8f0",
-            insertbackground="#ffffff",
+            top, textvariable=self.big_timer_var, font=FONTS["timer"], fg=P["accent_text"], bg=P["surface"]
+        ).pack(side=tk.LEFT, padx=(0, S(18)))
+        ttk.Label(top, textvariable=self.status_label_var, style="Status.TLabel").pack(
+            side=tk.LEFT, fill=tk.X, expand=True
         )
-        pop_box.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+
+        console = ModernText(card.body, console=True)
+        console.pack(fill=tk.BOTH, expand=True)
+        pop_box = console.text
         self._configure_log_tags(pop_box)
 
         existing_text = self.log_box.get("1.0", tk.END)
         if existing_text.strip():
             for line in existing_text.splitlines():
-                tag = self._classify_log_tag(line)
-                pop_box.insert(tk.END, line + "\n", tag)
+                pop_box.insert(tk.END, line + "\n", self._classify_log_tag(line))
             pop_box.see(tk.END)
         pop_box.configure(state=tk.DISABLED)
         self._popout_log_box = pop_box
 
+    def _field_label(self, parent, text: str, row: int, column: int = 0) -> None:
+        ttk.Label(parent, text=text, style="Field.TLabel").grid(
+            row=row, column=column, sticky="w", padx=(0, S(14)), pady=S(5)
+        )
+
+    def _build_account_block(self, parent, column: int, title: str, prefix: str) -> None:
+        email_key = f"{prefix}_sender_email"
+        pw_key = f"{prefix}_sender_app_password"
+
+        blk = ttk.Frame(parent)
+        blk.grid(row=0, column=column, sticky="nsew", padx=(0, S(14)) if column == 0 else (S(14), 0))
+        blk.columnconfigure(0, weight=1)
+
+        ttk.Label(blk, text=title, style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, S(8)))
+
+        ttk.Label(blk, text="Email address", style="Field.TLabel").grid(row=1, column=0, columnspan=3, sticky="w")
+        em_var = tk.StringVar(value=str(self.config.get(email_key, "")))
+        self.setting_vars[email_key] = em_var
+        ttk.Entry(blk, textvariable=em_var).grid(row=2, column=0, columnspan=3, sticky="ew", pady=(S(3), S(10)))
+
+        lbl_row = ttk.Frame(blk)
+        lbl_row.grid(row=3, column=0, columnspan=3, sticky="ew")
+        ttk.Label(lbl_row, text="App password", style="Field.TLabel").pack(side=tk.LEFT)
+        len_var = tk.StringVar(value="")
+        badge = ttk.Label(lbl_row, textvariable=len_var, style="FieldHint.TLabel")
+        badge.pack(side=tk.RIGHT)
+
+        pw_var = tk.StringVar(value=str(self.config.get(pw_key, "")))
+        self.setting_vars[pw_key] = pw_var
+        pw_entry = ttk.Entry(blk, textvariable=pw_var, show="•")
+        pw_entry.grid(row=4, column=0, sticky="ew", pady=(S(3), 0))
+        self._secret_entries.append(pw_entry)
+
+        ttk.Button(
+            blk, text="Clear", style="SmallGhost.TButton",
+            command=lambda: (pw_var.set(""), pw_entry.focus_set()),
+        ).grid(row=4, column=1, padx=(S(8), 0), pady=(S(3), 0))
+        ttk.Button(
+            blk, text="Set & test", style="SmallAccent.TButton",
+            command=lambda: self._open_password_test_window(email_key, pw_key, title),
+        ).grid(row=4, column=2, padx=(S(6), 0), pady=(S(3), 0))
+
+        pw_var.trace_add("write", lambda *_: self._update_pw_length_badges())
+        em_var.trace_add("write", lambda *_: self._update_pw_length_badges())
+
+        setattr(self, f"{prefix}_pw_entry", pw_entry)
+        setattr(self, f"{prefix}_pw_len_var", len_var)
+        self._pw_badges[pw_key] = (email_key, len_var, badge)
+
     def _build_settings_tab(self, parent: ttk.Frame) -> None:
-        top_grid = ttk.Frame(parent)
-        top_grid.pack(fill=tk.X, pady=(0, 6))
-        top_grid.columnconfigure(0, weight=1)
-        top_grid.columnconfigure(1, weight=1)
-
-        # 1. Universal AI Provider, Model & API Key Configuration
-        api_frame = ttk.LabelFrame(
-            top_grid,
-            text=" MedhAI AI Engine | Providers & Models (Saves Key Per Provider) ",
-            padding=6,
-        )
-        api_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-
-        ttk.Label(api_frame, text="AI Provider:").grid(
-            row=0, column=0, sticky="w", padx=(0, 6), pady=2
-        )
-        self.settings_provider_combo = ttk.Combobox(
-            api_frame,
-            textvariable=self.provider_var,
-            values=list(AI_PROVIDERS.keys()),
-            state="readonly",
-            width=30,
-        )
-        self.settings_provider_combo.grid(row=0, column=1, sticky="ew", pady=2)
-        self.settings_provider_combo.bind(
-            "<<ComboboxSelected>>", self._on_provider_changed
+        self._page_header(
+            parent,
+            "AI & Settings",
+            "Choose your AI engine, connect sender accounts and fine-tune the instructions MedhAI follows.",
         )
 
-        ttk.Label(api_frame, text="Preferred AI Model:").grid(
-            row=1, column=0, sticky="w", padx=(0, 6), pady=2
-        )
-        self.settings_model_combo = ttk.Combobox(
-            api_frame,
-            textvariable=self.model_var,
-            width=30,
-        )
-        self.settings_model_combo.grid(row=1, column=1, sticky="ew", pady=2)
-        self.settings_model_combo.bind("<<ComboboxSelected>>", self._on_model_changed)
-
-        ttk.Label(api_frame, text="API Key (for Selected Provider):").grid(
-            row=2, column=0, sticky="w", padx=(0, 6), pady=2
-        )
-        init_prov = self.provider_var.get()
-        init_key = self.config.get("provider_api_keys", {}).get(init_prov, "")
-        self.provider_api_key_var = tk.StringVar(value=init_key)
-        api_key_entry = ttk.Entry(
-            api_frame, textvariable=self.provider_api_key_var, show="*", width=30
-        )
-        api_key_entry.grid(row=2, column=1, sticky="ew", pady=2)
-
-        ttk.Label(api_frame, text="Custom API URL (if Custom):").grid(
-            row=3, column=0, sticky="w", padx=(0, 6), pady=2
-        )
-        self.custom_url_var = tk.StringVar(
-            value=self.config.get(
-                "custom_ai_base_url", "https://api.together.xyz/v1/chat/completions"
-            )
-        )
-        ttk.Entry(api_frame, textvariable=self.custom_url_var, width=30).grid(
-            row=3, column=1, sticky="ew", pady=2
-        )
-
-        # SMTP Server & Preset Row inside Left Card
-        ttk.Label(api_frame, text="Email Provider Preset:").grid(
-            row=4, column=0, sticky="w", padx=(0, 6), pady=2
-        )
-        self.smtp_preset_var = tk.StringVar(value="Gmail (smtp.gmail.com:587)")
-        smtp_preset_combo = ttk.Combobox(
-            api_frame,
-            textvariable=self.smtp_preset_var,
-            values=list(SMTP_PRESETS.keys()),
-            state="readonly",
-            width=30,
-        )
-        smtp_preset_combo.grid(row=4, column=1, sticky="ew", pady=2)
-        smtp_preset_combo.bind("<<ComboboxSelected>>", self._on_smtp_preset_changed)
-
-        smtp_sub_row = ttk.Frame(api_frame)
-        smtp_sub_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 0))
-        ttk.Label(smtp_sub_row, text="SMTP Host:").pack(side=tk.LEFT)
-        self.smtp_server_var = tk.StringVar(
-            value=str(self.config.get("smtp_server", "smtp.gmail.com"))
-        )
-        ttk.Entry(smtp_sub_row, textvariable=self.smtp_server_var, width=16).pack(
-            side=tk.LEFT, padx=(4, 8)
-        )
-        ttk.Label(smtp_sub_row, text="Port:").pack(side=tk.LEFT)
-        self.smtp_port_var = tk.StringVar(
-            value=str(self.config.get("smtp_port", 587))
-        )
-        ttk.Entry(smtp_sub_row, textvariable=self.smtp_port_var, width=5).pack(
-            side=tk.LEFT, padx=(4, 8)
-        )
-        ttk.Label(smtp_sub_row, text="Delay(s):").pack(side=tk.LEFT)
-        self.batch_delay_var = tk.StringVar(
-            value=str(self.config.get("batch_delay_seconds", 2))
-        )
-        ttk.Entry(smtp_sub_row, textvariable=self.batch_delay_var, width=4).pack(
-            side=tk.LEFT, padx=(4, 4)
-        )
+        # Sticky footer with save action
+        footer = ttk.Frame(parent, style="App.TFrame")
+        footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(S(12), 0))
         ttk.Button(
-            smtp_sub_row, text="🧪 Test AI", command=self._test_ai_connection
+            footer, text="Save settings", style="Accent.TButton", command=self._save_all_settings
         ).pack(side=tk.RIGHT)
-
-        api_frame.columnconfigure(1, weight=1)
-
-        # 2. Dedicated C2C Email vs. W2/Full-Time Email Accounts
-        gmail_frame = ttk.LabelFrame(
-            top_grid,
-            text=" 2. Dedicated Sender Email Accounts (C2C Account vs. W2/FT Account + Extra Accounts) ",
-            padding=6,
-        )
-        gmail_frame.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-
-        self.setting_vars = {}
-
-        # Row 0: C2C Sender Email
-        ttk.Label(gmail_frame, text="C2C Sender Email:").grid(
-            row=0, column=0, sticky="w", padx=(0, 6), pady=2
-        )
-        c2c_em_var = tk.StringVar(value=str(self.config.get("c2c_sender_email", "")))
-        self.setting_vars["c2c_sender_email"] = c2c_em_var
-        ttk.Entry(gmail_frame, textvariable=c2c_em_var, width=30).grid(
-            row=0, column=1, columnspan=2, sticky="ew", pady=2
-        )
-
-        # Row 1: C2C App Password (standard Entry + Clear button + live char counter)
-        ttk.Label(gmail_frame, text="C2C App Password:").grid(
-            row=1, column=0, sticky="w", padx=(0, 6), pady=2
-        )
-        c2c_pw_var = tk.StringVar(
-            value=str(self.config.get("c2c_sender_app_password", ""))
-        )
-        self.setting_vars["c2c_sender_app_password"] = c2c_pw_var
-        self.c2c_pw_entry = ttk.Entry(gmail_frame, textvariable=c2c_pw_var, show="", width=22)
-        self.c2c_pw_entry.grid(row=1, column=1, sticky="ew", pady=2)
-        self._secret_entries.append(self.c2c_pw_entry)
-
-        c2c_pw_tools = ttk.Frame(gmail_frame)
-        c2c_pw_tools.grid(row=1, column=2, sticky="e", padx=(4, 0))
-        self.c2c_pw_len_var = tk.StringVar(value="")
-        ttk.Label(
-            c2c_pw_tools, textvariable=self.c2c_pw_len_var, font=("Consolas", 8, "bold")
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(
-            c2c_pw_tools,
-            text="🗑 Clear",
-            width=6,
-            command=lambda: (c2c_pw_var.set(""), self.c2c_pw_entry.focus_set()),
-        ).pack(side=tk.LEFT, padx=(0, 3))
-        ttk.Button(
-            c2c_pw_tools,
-            text="🔑 Set & Test",
-            command=lambda: self._open_password_test_window("c2c_sender_email", "c2c_sender_app_password", "C2C Account"),
-        ).pack(side=tk.LEFT)
-
-        # Row 2: W2/FT Sender Email
-        ttk.Label(gmail_frame, text="W2/FT Sender Email:").grid(
-            row=2, column=0, sticky="w", padx=(0, 6), pady=2
-        )
-        w2_em_var = tk.StringVar(value=str(self.config.get("w2_sender_email", "")))
-        self.setting_vars["w2_sender_email"] = w2_em_var
-        ttk.Entry(gmail_frame, textvariable=w2_em_var, width=30).grid(
-            row=2, column=1, columnspan=2, sticky="ew", pady=2
-        )
-
-        # Row 3: W2/FT App Password (standard Entry + Clear button + live char counter)
-        ttk.Label(gmail_frame, text="W2/FT App Password:").grid(
-            row=3, column=0, sticky="w", padx=(0, 6), pady=2
-        )
-        w2_pw_var = tk.StringVar(
-            value=str(self.config.get("w2_sender_app_password", ""))
-        )
-        self.setting_vars["w2_sender_app_password"] = w2_pw_var
-        self.w2_pw_entry = ttk.Entry(gmail_frame, textvariable=w2_pw_var, show="", width=22)
-        self.w2_pw_entry.grid(row=3, column=1, sticky="ew", pady=2)
-        self._secret_entries.append(self.w2_pw_entry)
-
-        w2_pw_tools = ttk.Frame(gmail_frame)
-        w2_pw_tools.grid(row=3, column=2, sticky="e", padx=(4, 0))
-        self.w2_pw_len_var = tk.StringVar(value="")
-        ttk.Label(
-            w2_pw_tools, textvariable=self.w2_pw_len_var, font=("Consolas", 8, "bold")
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(
-            w2_pw_tools,
-            text="🗑 Clear",
-            width=6,
-            command=lambda: (w2_pw_var.set(""), self.w2_pw_entry.focus_set()),
-        ).pack(side=tk.LEFT, padx=(0, 3))
-        ttk.Button(
-            w2_pw_tools,
-            text="🔑 Set & Test",
-            command=lambda: self._open_password_test_window("w2_sender_email", "w2_sender_app_password", "W2/FT Account"),
-        ).pack(side=tk.LEFT)
-
-        c2c_pw_var.trace_add("write", lambda *_: self._update_pw_length_badges())
-        w2_pw_var.trace_add("write", lambda *_: self._update_pw_length_badges())
-        self._update_pw_length_badges()
-
-        # Row 4: Extra Email row
-        extra_row = ttk.Frame(gmail_frame)
-        extra_row.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(6, 0))
-        ttk.Label(extra_row, text="Extra Email:").pack(side=tk.LEFT)
-        self.extra_email_var = tk.StringVar()
-        ttk.Entry(extra_row, textvariable=self.extra_email_var, width=16).pack(
-            side=tk.LEFT, padx=(4, 4)
-        )
-        ttk.Label(extra_row, text="Pass:").pack(side=tk.LEFT)
-        self.extra_pass_var = tk.StringVar()
-        extra_pw_entry = ttk.Entry(
-            extra_row, textvariable=self.extra_pass_var, show="", width=12
-        )
-        extra_pw_entry.pack(side=tk.LEFT, padx=(4, 4))
-        self._secret_entries.append(extra_pw_entry)
-        ttk.Button(extra_row, text="+ Add", command=self._add_extra_gmail).pack(
-            side=tk.LEFT, padx=(0, 4)
-        )
-        ttk.Button(
-            extra_row, text="📨 Send Test Email", command=self._send_real_test_email
-        ).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(
-            extra_row, text="🔌 Test Login (465 & 587)", command=self._test_smtp_connections
-        ).pack(side=tk.RIGHT)
-
-        # Row 5: Show Passwords checkbox
-        show_pw_row = ttk.Frame(gmail_frame)
-        show_pw_row.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(4, 0))
-        self.show_secrets_var = tk.BooleanVar(value=True)
+        self.show_secrets_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
-            show_pw_row,
-            text="👁 Show App Passwords (Verify exact 16 chars)",
+            footer,
+            text="Show API keys & passwords",
             variable=self.show_secrets_var,
             command=self._toggle_show_secrets,
+            style="App.TCheckbutton",
         ).pack(side=tk.LEFT)
+        footer_note = ttk.Label(
+            footer,
+            text=f"Stored in plain text at ~/{CONFIG_PATH.name} — keep it private.  Ctrl+S saves.",
+            style="AppMuted.TLabel",
+        )
+        footer_note.pack(side=tk.LEFT, padx=(S(18), 0))
+        Tooltip(footer_note, str(CONFIG_PATH))
+
+        scroller = ScrollFrame(parent)
+        scroller.pack(fill=tk.BOTH, expand=True)
+        page = scroller.inner
+        page.columnconfigure(0, weight=1, uniform="settings")
+        page.columnconfigure(1, weight=1, uniform="settings")
+        gap = S(16)
+
+        # ---- 1. AI provider ----
+        ai = make_card(page, "AI provider", "API keys and preferred models are remembered per provider.")
+        ai.grid(row=0, column=0, sticky="nsew", padx=(0, gap // 2), pady=(0, gap))
+        b = ai.body
+        b.columnconfigure(1, weight=1)
+
+        self._field_label(b, "Provider", 0)
+        self.settings_provider_combo = ttk.Combobox(
+            b, textvariable=self.provider_var, values=list(AI_PROVIDERS.keys()), state="readonly"
+        )
+        self.settings_provider_combo.grid(row=0, column=1, columnspan=2, sticky="ew", pady=S(5))
+        self.settings_provider_combo.bind("<<ComboboxSelected>>", self._on_provider_changed)
+
+        self._field_label(b, "Model", 1)
+        self.settings_model_combo = ttk.Combobox(b, textvariable=self.model_var)
+        self.settings_model_combo.grid(row=1, column=1, sticky="ew", pady=S(5))
+        for seq in ("<<ComboboxSelected>>", "<Return>", "<FocusOut>"):
+            self.settings_model_combo.bind(seq, self._on_model_changed)
+        ttk.Button(
+            b, text="Fetch models", style="Small.TButton", command=self._fetch_live_models_clicked
+        ).grid(row=1, column=2, sticky="e", padx=(S(8), 0), pady=S(5))
+
+        self._field_label(b, "API key", 2)
+        init_key = self.config.get("provider_api_keys", {}).get(self.provider_var.get(), "")
+        self.provider_api_key_var = tk.StringVar(value=init_key)
+        api_key_entry = ttk.Entry(b, textvariable=self.provider_api_key_var, show="•")
+        api_key_entry.grid(row=2, column=1, columnspan=2, sticky="ew", pady=S(5))
+        self._secret_entries.append(api_key_entry)
+
+        self._field_label(b, "Custom API URL", 3)
+        self.custom_url_var = tk.StringVar(
+            value=self.config.get("custom_ai_base_url", "https://api.together.xyz/v1/chat/completions")
+        )
+        ttk.Entry(b, textvariable=self.custom_url_var).grid(row=3, column=1, columnspan=2, sticky="ew", pady=S(5))
+        ttk.Label(
+            b, text="Only used by “Custom OpenAI-Compatible API”.", style="FieldHint.TLabel"
+        ).grid(row=4, column=1, columnspan=2, sticky="w")
+
+        ai_btns = ttk.Frame(b)
+        ai_btns.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(S(14), 0))
+        ttk.Button(
+            ai_btns, text="Test connection", style="Accent.TButton", command=self._test_ai_connection
+        ).pack(side=tk.LEFT)
+        ttk.Checkbutton(
+            ai_btns, text="Fail over to other providers", variable=self.cross_fallback_var
+        ).pack(side=tk.LEFT, padx=(S(16), 0))
+
+        # ---- 2. Email delivery ----
+        mail = make_card(page, "Email delivery", "SMTP server used for applications and follow-ups.")
+        mail.grid(row=0, column=1, sticky="nsew", padx=(gap // 2, 0), pady=(0, gap))
+        m = mail.body
+        m.columnconfigure(1, weight=1)
+
+        current_host = str(self.config.get("smtp_server", "smtp.gmail.com")).strip().lower()
+        preset_label = next(
+            (lbl for lbl, (host, _p) in SMTP_PRESETS.items() if host and host == current_host),
+            "Custom SMTP Server",
+        )
+        self._field_label(m, "Provider preset", 0)
+        self.smtp_preset_var = tk.StringVar(value=preset_label)
+        smtp_preset_combo = ttk.Combobox(
+            m, textvariable=self.smtp_preset_var, values=list(SMTP_PRESETS.keys()), state="readonly"
+        )
+        smtp_preset_combo.grid(row=0, column=1, sticky="ew", pady=S(5))
+        smtp_preset_combo.bind("<<ComboboxSelected>>", self._on_smtp_preset_changed)
+
+        self._field_label(m, "SMTP host", 1)
+        host_row = ttk.Frame(m)
+        host_row.grid(row=1, column=1, sticky="ew", pady=S(5))
+        self.smtp_server_var = tk.StringVar(value=str(self.config.get("smtp_server", "smtp.gmail.com")))
+        self.smtp_port_var = tk.StringVar(value=str(self.config.get("smtp_port", 587)))
+        ttk.Entry(host_row, textvariable=self.smtp_port_var, width=6).pack(side=tk.RIGHT)
+        ttk.Label(host_row, text="Port", style="Field.TLabel").pack(side=tk.RIGHT, padx=(S(12), S(8)))
+        ttk.Entry(host_row, textvariable=self.smtp_server_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self._field_label(m, "Delay between emails", 2)
+        delay_row = ttk.Frame(m)
+        delay_row.grid(row=2, column=1, sticky="w", pady=S(5))
+        self.batch_delay_var = tk.StringVar(value=str(self.config.get("batch_delay_seconds", 2)))
+        ttk.Entry(delay_row, textvariable=self.batch_delay_var, width=6).pack(side=tk.LEFT)
+        ttk.Label(delay_row, text="seconds", style="Muted.TLabel").pack(side=tk.LEFT, padx=(S(8), 0))
+
+        self.allow_insecure_tls_var = tk.BooleanVar(value=self.config.get("allow_insecure_smtp_tls", False))
+        insecure_cb = ttk.Checkbutton(
+            m, text="Allow unverified TLS (not recommended)", variable=self.allow_insecure_tls_var
+        )
+        insecure_cb.grid(row=3, column=0, columnspan=2, sticky="w", pady=(S(12), 0))
+        Tooltip(
+            insecure_cb,
+            "Only enable if antivirus or a corporate proxy intercepts TLS and verified\n"
+            "connections fail. Without verification your password could be intercepted.",
+        )
+        ttk.Label(
+            m,
+            text="Gmail addresses always use smtp.gmail.com and try ports 465 and 587.",
+            style="FieldHint.TLabel",
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(S(6), 0))
+
+        # ---- 3. Sender accounts ----
+        acc = make_card(
+            page,
+            "Sender accounts",
+            "For Gmail, create a 16-character App Password (Google Account → Security) — never use your normal password.",
+        )
+        acc.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(0, gap))
+        a = acc.body
+        a.columnconfigure(0, weight=1, uniform="acc")
+        a.columnconfigure(1, weight=1, uniform="acc")
+
+        self.setting_vars = {}
+        self._build_account_block(a, 0, "Contract (C2C)", "c2c")
+        self._build_account_block(a, 1, "Full-time / W2", "w2")
+
+        ttk.Separator(a).grid(row=1, column=0, columnspan=2, sticky="ew", pady=S(18))
+
+        extra = ttk.Frame(a)
+        extra.grid(row=2, column=0, columnspan=2, sticky="ew")
+        extra.columnconfigure(0, weight=3)
+        extra.columnconfigure(1, weight=2)
+        ttk.Label(extra, text="Additional accounts", style="Section.TLabel").grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, S(8))
+        )
+        ttk.Label(extra, text="Email address", style="Field.TLabel").grid(row=1, column=0, sticky="w")
+        ttk.Label(extra, text="App password", style="Field.TLabel").grid(row=1, column=1, sticky="w")
+        self.extra_email_var = tk.StringVar()
+        ttk.Entry(extra, textvariable=self.extra_email_var).grid(
+            row=2, column=0, sticky="ew", padx=(0, S(10)), pady=(S(3), 0)
+        )
+        self.extra_pass_var = tk.StringVar()
+        extra_pw_entry = ttk.Entry(extra, textvariable=self.extra_pass_var, show="•")
+        extra_pw_entry.grid(row=2, column=1, sticky="ew", pady=(S(3), 0))
+        self._secret_entries.append(extra_pw_entry)
+        ttk.Button(extra, text="Add account", style="Small.TButton", command=self._add_extra_gmail).grid(
+            row=2, column=2, padx=(S(10), 0), pady=(S(3), 0)
+        )
+        ttk.Button(
+            extra, text="Remove all", style="SmallGhost.TButton", command=self._clear_extra_gmails
+        ).grid(row=2, column=3, padx=(S(6), 0), pady=(S(3), 0))
+        self.extra_accounts_var = tk.StringVar(value="")
+        ttk.Label(extra, textvariable=self.extra_accounts_var, style="FieldHint.TLabel").grid(
+            row=3, column=0, columnspan=4, sticky="w", pady=(S(6), 0)
+        )
+
+        tests = ttk.Frame(a)
+        tests.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(S(16), 0))
+        ttk.Button(
+            tests, text="Test login (465 & 587)", style="Small.TButton", command=self._test_smtp_connections
+        ).pack(side=tk.LEFT)
+        ttk.Button(
+            tests, text="Send test email to myself", style="Small.TButton", command=self._send_real_test_email
+        ).pack(side=tk.LEFT, padx=(S(8), 0))
+
+        # ---- 4. Signatures ----
+        sig = make_card(page, "Signatures", "Appended to the end of each email when “Append signature” is on.")
+        sig.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(0, gap))
+        s = sig.body
+        s.columnconfigure(0, weight=1, uniform="sig")
+        s.columnconfigure(1, weight=1, uniform="sig")
+        ttk.Label(s, text="Contract (C2C)", style="Field.TLabel").grid(row=0, column=0, sticky="w", pady=(0, S(4)))
+        ttk.Label(s, text="Full-time / W2", style="Field.TLabel").grid(
+            row=0, column=1, sticky="w", padx=(S(14), 0), pady=(0, S(4))
+        )
+        c2c_sig_box = ModernText(s, height=5, mono=True)
+        c2c_sig_box.grid(row=1, column=0, sticky="nsew", padx=(0, S(7)))
+        self.c2c_sig_text = c2c_sig_box.text
+        self.c2c_sig_text.insert("1.0", self.config.get("c2c_signature", DEFAULT_C2C_SIGNATURE))
+        w2_sig_box = ModernText(s, height=5, mono=True)
+        w2_sig_box.grid(row=1, column=1, sticky="nsew", padx=(S(7), 0))
+        self.w2_sig_text = w2_sig_box.text
+        self.w2_sig_text.insert("1.0", self.config.get("w2_signature", DEFAULT_W2_SIGNATURE))
+
+        # ---- 5. AI instructions ----
+        prompts = make_card(
+            page,
+            "AI instructions",
+            "What the model is told. These guide the AI — always review generated emails and resume edits.",
+        )
+        prompts.grid(row=3, column=0, columnspan=2, sticky="nsew")
+        ttk.Button(
+            prompts.actions, text="Reset to defaults", style="SmallGhost.TButton",
+            command=self._reset_prompts_to_latest,
+        ).pack(side=tk.RIGHT)
+        pb = prompts.body
+        pb.columnconfigure(0, weight=1)
+        ttk.Label(pb, text="Email writer", style="Field.TLabel").grid(row=0, column=0, sticky="w", pady=(0, S(4)))
+        gem_box = ModernText(pb, height=12, font=FONTS["mono_small"])
+        gem_box.grid(row=1, column=0, sticky="nsew")
+        self.gem_text = gem_box.text
+        self.gem_text.insert("1.0", self.config.get("gem_instructions", DEFAULT_GEM_INSTRUCTION))
+        ttk.Label(pb, text="Resume tailoring", style="Field.TLabel").grid(
+            row=2, column=0, sticky="w", pady=(S(14), S(4))
+        )
+        tailor_box = ModernText(pb, height=10, font=FONTS["mono_small"])
+        tailor_box.grid(row=3, column=0, sticky="nsew")
+        self.tailor_text = tailor_box.text
+        self.tailor_text.insert(
+            "1.0", self.config.get("resume_tailor_instructions", DEFAULT_RESUME_TAILOR_INSTRUCTION)
+        )
+
+        self._update_pw_length_badges()
         self._toggle_show_secrets()
 
-        gmail_frame.columnconfigure(1, weight=1)
-
-        # 3. C2C vs W2 Signature Blocks
-        sig_grid = ttk.Frame(parent)
-        sig_grid.pack(fill=tk.X, pady=(0, 6))
-        sig_grid.columnconfigure(0, weight=1)
-        sig_grid.columnconfigure(1, weight=1)
-
-        c2c_sig_frame = ttk.LabelFrame(
-            sig_grid,
-            text=" C2C Submission Block / Signature (Appended to C2C Emails) ",
-            padding=6,
-        )
-        c2c_sig_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-        self.c2c_sig_text = scrolledtext.ScrolledText(
-            c2c_sig_frame, wrap=tk.WORD, height=5, font=("Consolas", 9)
-        )
-        self.c2c_sig_text.pack(fill=tk.BOTH, expand=True)
-        self.c2c_sig_text.insert(
-            "1.0", self.config.get("c2c_signature", DEFAULT_C2C_SIGNATURE)
-        )
-
-        w2_sig_frame = ttk.LabelFrame(
-            sig_grid,
-            text=" W2 / Full-Time Signature Block (Appended to W2 Emails) ",
-            padding=6,
-        )
-        w2_sig_frame.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-        self.w2_sig_text = scrolledtext.ScrolledText(
-            w2_sig_frame, wrap=tk.WORD, height=5, font=("Consolas", 9)
-        )
-        self.w2_sig_text.pack(fill=tk.BOTH, expand=True)
-        self.w2_sig_text.insert(
-            "1.0", self.config.get("w2_signature", DEFAULT_W2_SIGNATURE)
-        )
-
-        # 4. Prompts PanedWindow
-        prompts_pane = ttk.PanedWindow(parent, orient=tk.VERTICAL)
-        prompts_pane.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
-
-        gem_frame = ttk.LabelFrame(
-            prompts_pane,
-            text=" 1. Email Writer 'Gem' Instructions (Natural Human Tone — Locks True Years of Experience) ",
-            padding=6,
-        )
-        self.gem_text = scrolledtext.ScrolledText(
-            gem_frame, wrap=tk.WORD, height=6, font=("Consolas", 9)
-        )
-        self.gem_text.pack(fill=tk.BOTH, expand=True)
-        self.gem_text.insert(
-            "1.0", self.config.get("gem_instructions", DEFAULT_GEM_INSTRUCTION)
-        )
-        prompts_pane.add(gem_frame, weight=1)
-
-        tailor_frame = ttk.LabelFrame(
-            prompts_pane,
-            text=" 2. 80%+ JD Skill & Point Tailoring Rules (Updates ONLY Skills & Points — Locks Experience/Roles/Format) ",
-            padding=6,
-        )
-        self.tailor_text = scrolledtext.ScrolledText(
-            tailor_frame, wrap=tk.WORD, height=6, font=("Consolas", 9)
-        )
-        self.tailor_text.pack(fill=tk.BOTH, expand=True)
-        self.tailor_text.insert(
-            "1.0",
-            self.config.get(
-                "resume_tailor_instructions", DEFAULT_RESUME_TAILOR_INSTRUCTION
-            ),
-        )
-        prompts_pane.add(tailor_frame, weight=1)
-
-        btn_row = ttk.Frame(parent)
-        btn_row.pack(fill=tk.X)
-        ttk.Button(
-            btn_row, text="Clear Extra Emails", command=self._clear_extra_gmails
-        ).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(
-            btn_row,
-            text="🔄 Reset Prompts to Latest",
-            command=self._reset_prompts_to_latest,
-        ).pack(side=tk.LEFT)
-        ttk.Button(
-            btn_row, text="💾 Save All Settings", command=self._save_all_settings
-        ).pack(side=tk.RIGHT, ipadx=10, ipady=4)
-
     def _toggle_show_secrets(self) -> None:
-        mask = "" if self.show_secrets_var.get() else "*"
+        mask = "" if self.show_secrets_var.get() else "•"
         for entry_w in self._secret_entries:
             try:
                 entry_w.configure(show=mask)
@@ -3104,23 +4154,32 @@ class MedhAIApp:
                 pass
 
     def _update_pw_length_badges(self) -> None:
-        for key, lbl_var in (
-            ("c2c_sender_app_password", getattr(self, "c2c_pw_len_var", None)),
-            ("w2_sender_app_password", getattr(self, "w2_pw_len_var", None)),
-        ):
-            if lbl_var is None or key not in self.setting_vars:
+        if not hasattr(self, "setting_vars"):
+            return
+        for pw_key, (email_key, len_var, badge) in self._pw_badges.items():
+            if pw_key not in self.setting_vars or email_key not in self.setting_vars:
                 continue
-            raw_val = self.setting_vars[key].get()
-            compact = re.sub(r"\s+", "", str(raw_val or ""))
-            n = len(compact)
+            is_gmail = _is_gmail_address(self.setting_vars[email_key].get())
+            n = len(re.sub(r"\s+", "", str(self.setting_vars[pw_key].get() or "")))
             if n == 0:
-                lbl_var.set("(empty)")
+                len_var.set("Not set")
+                style = "FieldHint.TLabel"
+            elif not is_gmail:
+                len_var.set(f"{n} characters")
+                style = "FieldOk.TLabel"
             elif n == 16:
-                lbl_var.set("(16 chars ✅)")
+                len_var.set("✓ 16 characters")
+                style = "FieldOk.TLabel"
             elif n > 16:
-                lbl_var.set(f"({n} chars ⚠️ click Clear)")
+                len_var.set(f"{n} characters — expected 16, click Clear")
+                style = "FieldWarn.TLabel"
             else:
-                lbl_var.set(f"({n} chars ⚠️)")
+                len_var.set(f"{n} of 16 characters")
+                style = "FieldWarn.TLabel"
+            try:
+                badge.configure(style=style)
+            except Exception:
+                pass
 
     def _heal_password_for_email(self, email_addr: str, working_pw: str) -> None:
         """Called when SMTP login succeeds using a healed 16-char slice so config is updated permanently."""
@@ -3154,9 +4213,7 @@ class MedhAIApp:
     def _on_provider_changed(self, _event=None) -> None:
         prev_prov = self._active_provider_for_key_entry
         if prev_prov:
-            self.config.setdefault("provider_api_keys", {})[
-                prev_prov
-            ] = self.provider_api_key_var.get().strip()
+            self.config.setdefault("provider_api_keys", {})[prev_prov] = self.provider_api_key_var.get().strip()
 
         new_prov = self.provider_var.get()
         self._active_provider_for_key_entry = new_prov
@@ -3166,24 +4223,24 @@ class MedhAIApp:
         self.provider_api_key_var.set(saved_key)
 
         p_info = AI_PROVIDERS.get(new_prov, AI_PROVIDERS["Google Gemini"])
-        models_list = list(p_info.get("models", []))
-        saved_model = (
-            self.config.get("provider_models", {}).get(new_prov)
-            or p_info["default_model"]
-        )
+        models_list = list(_DISCOVERED_MODELS_CACHE.get(new_prov) or p_info.get("models", []))
+        saved_model = self.config.get("provider_models", {}).get(new_prov) or p_info["default_model"]
         self.ws_model_combo["values"] = models_list
         self.settings_model_combo["values"] = models_list
         self.model_var.set(saved_model)
         save_config(self.config)
+        self._update_sidebar_status()
 
     def _on_model_changed(self, _event=None) -> None:
         prov = self.provider_var.get()
         chosen_model = self.model_var.get().strip()
         if prov and chosen_model:
-            self.config.setdefault("provider_models", {})[prov] = chosen_model
-            if prov == "Google Gemini":
-                self.config["gemini_model"] = chosen_model
-            save_config(self.config)
+            if self.config.setdefault("provider_models", {}).get(prov) != chosen_model:
+                self.config["provider_models"][prov] = chosen_model
+                if prov == "Google Gemini":
+                    self.config["gemini_model"] = chosen_model
+                save_config(self.config)
+        self._update_sidebar_status()
 
     def _on_smtp_preset_changed(self, _event=None) -> None:
         preset = self.smtp_preset_var.get()
@@ -3277,33 +4334,28 @@ class MedhAIApp:
         )
 
     def _build_history_tab(self, parent: ttk.Frame) -> None:
-        top_bar = ttk.Frame(parent)
-        top_bar.pack(fill=tk.X, pady=(0, 6))
-
-        self.csv_status_var = tk.StringVar(
-            value=f"CSV File: {get_active_csv_path(self.config)} (0 records)"
+        P = PALETTE
+        self.csv_status_var = tk.StringVar(value=f"{get_active_csv_path(self.config)}  ·  0 applications")
+        actions = self._page_header(parent, "History & Follow-ups", subtitle_var=self.csv_status_var)
+        ttk.Button(actions, text="Link CSV…", style="Ghost.TButton", command=self._browse_custom_csv).pack(
+            side=tk.LEFT
         )
-        ttk.Label(
-            top_bar,
-            textvariable=self.csv_status_var,
-            font=("Segoe UI", 9, "bold"),
-        ).pack(side=tk.LEFT)
+        ttk.Button(actions, text="Open in Excel", style="Ghost.TButton", command=self._open_csv_in_excel).pack(
+            side=tk.LEFT, padx=(S(8), 0)
+        )
+        ttk.Button(actions, text="Refresh", command=lambda: self._refresh_history_table(force_rescan=True)).pack(side=tk.LEFT, padx=(S(8), 0))
 
-        ttk.Button(
-            top_bar, text="🔄 Refresh History", command=self._refresh_history_table
-        ).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(
-            top_bar, text="📊 Open CSV in Excel", command=self._open_csv_in_excel
-        ).pack(side=tk.RIGHT, padx=4)
-        ttk.Button(
-            top_bar, text="📂 Load / Link CSV...", command=self._browse_custom_csv
-        ).pack(side=tk.RIGHT, padx=4)
-
-        # Vertical PanedWindow so user can see Sent Table + Preserved JD Viewer + Follow-Up Template
         history_paned = ttk.PanedWindow(parent, orient=tk.VERTICAL)
         history_paned.pack(fill=tk.BOTH, expand=True)
 
-        # 1. Sent Applications Table
+        # 1. Applications table
+        table_card = make_card(history_paned, "Sent applications")
+        self.history_filter_var = tk.StringVar()
+        search = ttk.Entry(table_card.actions, textvariable=self.history_filter_var, width=34)
+        search.pack(side=tk.RIGHT)
+        ttk.Label(table_card.actions, text="Search", style="Field.TLabel").pack(side=tk.RIGHT, padx=(0, S(8)))
+        self.history_filter_var.trace_add("write", lambda *_: self._render_history_rows(keep_selection=True))
+
         cols = (
             "timestamp",
             "emp_type",
@@ -3314,125 +4366,82 @@ class MedhAIApp:
             "edits_count",
             "jd_preview",
         )
-        tree_frame = ttk.Frame(history_paned)
-
-        self.history_tree = ttk.Treeview(
-            tree_frame, columns=cols, show="headings", selectmode="extended", height=9
-        )
-        vsb = ttk.Scrollbar(
-            tree_frame, orient="vertical", command=self.history_tree.yview
-        )
-        self.history_tree.configure(yscrollcommand=vsb.set)
+        tree_wrap = ttk.Frame(table_card.body)
+        tree_wrap.pack(fill=tk.BOTH, expand=True)
+        tree_wrap.rowconfigure(0, weight=1)
+        tree_wrap.columnconfigure(0, weight=1)
+        self.history_tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="extended", height=6)
+        vsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.history_tree.yview)
+        hsb = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.history_tree.xview)
+        self.history_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.history_tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns", padx=(S(4), 0))
+        hsb.grid(row=1, column=0, sticky="ew", pady=(S(4), 0))
 
         headings = {
-            "timestamp": ("Date / Time", 125),
-            "emp_type": ("Mode", 105),
-            "sender_email": ("From Email", 165),
-            "recipient_email": ("Recruiter Email", 180),
-            "subject": ("Subject", 260),
-            "attachment_name": ("Resume Sent", 160),
-            "edits_count": ("Edits", 50),
-            "jd_preview": ("JD Saved (Preview)", 220),
+            "timestamp": ("Date", 130, False),
+            "emp_type": ("Mode", 110, False),
+            "sender_email": ("From", 190, False),
+            "recipient_email": ("Recruiter", 200, False),
+            "subject": ("Subject", 300, True),
+            "attachment_name": ("Resume", 170, False),
+            "edits_count": ("Edits", 60, False),
+            "jd_preview": ("Job description", 260, True),
         }
-        for col, (lbl, width) in headings.items():
-            self.history_tree.heading(col, text=lbl)
-            self.history_tree.column(col, width=width, anchor="w")
-
-        self.history_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        for col, (lbl, width, stretch) in headings.items():
+            self.history_tree.heading(col, text=lbl, anchor="w")
+            self.history_tree.column(
+                col, width=S(width), minwidth=S(50), anchor="center" if col == "edits_count" else "w", stretch=stretch
+            )
+        self.history_tree.tag_configure("odd", background=P["surface_alt"])
+        self.history_tree.tag_configure("even", background=P["surface"])
+        self.history_tree.tag_configure("dry", foreground=P["text_muted"])
 
         self.history_tree.bind("<<TreeviewSelect>>", self._on_history_row_selected)
         self.history_tree.bind("<Double-1>", self._on_history_row_double_clicked)
+        history_paned.add(table_card, weight=3)
 
-        history_paned.add(tree_frame, weight=3)
+        # Bottom row: saved JD (left) and follow-up composer (right), side by side
+        bottom = ttk.PanedWindow(history_paned, orient=tk.HORIZONTAL)
+        history_paned.add(bottom, weight=2)
 
-        # 2. Saved Job Description (JD) Reference Viewer Panel
-        jd_ref_frame = ttk.LabelFrame(
-            history_paned,
-            text=" 📄 Preserved Job Description (JD) Reference for Selected Application (Click Any Row Above to View Full JD) ",
-            padding=6,
-        )
-        jd_ref_toolbar = ttk.Frame(jd_ref_frame)
-        jd_ref_toolbar.pack(fill=tk.X, pady=(0, 4))
+        # 2. Saved JD viewer
+        jd_card = make_card(bottom, "Saved job description")
+        jd_btns = ttk.Frame(jd_card.body)
+        jd_btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(S(10), 0))
+        ttk.Button(jd_btns, text="Copy", style="SmallGhost.TButton",
+                   command=self._copy_selected_jd_to_clipboard).pack(side=tk.LEFT)
+        ttk.Button(jd_btns, text="Load into Applications", style="SmallGhost.TButton",
+                   command=self._load_selected_jd_into_tab1).pack(side=tk.LEFT, padx=(S(6), 0))
+        ttk.Button(jd_btns, text="Open full view", style="SmallGhost.TButton",
+                   command=self._open_selected_jd_popup).pack(side=tk.LEFT, padx=(S(6), 0))
+        self.jd_ref_meta_var = tk.StringVar(value="Select an application above to see its saved job description.")
+        meta_lbl = ttk.Label(jd_card.body, textvariable=self.jd_ref_meta_var, style="Muted.TLabel")
+        meta_lbl.pack(anchor="w", fill=tk.X)
+        meta_lbl.bind("<Configure>", lambda e: meta_lbl.configure(wraplength=max(S(120), e.width)))
+        viewer = ModernText(jd_card.body, height=4, mono=True, readonly=True)
+        viewer.pack(fill=tk.BOTH, expand=True, pady=(S(6), 0))
+        self.saved_jd_viewer = viewer.text
+        bottom.add(jd_card, weight=1)
 
-        self.jd_ref_meta_var = tk.StringVar(
-            value="Select an application row above to inspect its preserved Job Description (JD)."
-        )
-        ttk.Label(
-            jd_ref_toolbar,
-            textvariable=self.jd_ref_meta_var,
-            font=("Segoe UI", 9, "bold"),
-        ).pack(side=tk.LEFT)
-
-        ttk.Button(
-            jd_ref_toolbar,
-            text="🪟 View JD in Full Popup",
-            command=self._open_selected_jd_popup,
-        ).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(
-            jd_ref_toolbar,
-            text="🔁 Load JD into Tab 1",
-            command=self._load_selected_jd_into_tab1,
-        ).pack(side=tk.RIGHT, padx=4)
-        ttk.Button(
-            jd_ref_toolbar,
-            text="📋 Copy Saved JD",
-            command=self._copy_selected_jd_to_clipboard,
-        ).pack(side=tk.RIGHT, padx=4)
-
-        self.saved_jd_viewer = scrolledtext.ScrolledText(
-            jd_ref_frame,
-            wrap=tk.WORD,
-            height=8,
-            font=("Consolas", 10),
-            bg="#0f172a",
-            fg="#e2e8f0",
-            insertbackground="#ffffff",
-            state=tk.DISABLED,
-        )
-        self.saved_jd_viewer.pack(fill=tk.BOTH, expand=True)
-
-        history_paned.add(jd_ref_frame, weight=3)
-
-        # 3. Follow-Up Template & 1-Click Send
-        fu_container = ttk.Frame(history_paned)
-        fu_frame = ttk.LabelFrame(
-            fu_container,
-            text=" Follow-Up Email Template (Uses {subject}, {date}, and {signature} placeholders) ",
-            padding=6,
-        )
-        fu_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
-        self.followup_text = scrolledtext.ScrolledText(
-            fu_frame, wrap=tk.WORD, height=4, font=("Consolas", 9)
-        )
-        self.followup_text.pack(fill=tk.BOTH, expand=True)
-        self.followup_text.insert(
-            "1.0", self.config.get("followup_template", DEFAULT_FOLLOWUP_TEMPLATE)
-        )
-
-        fu_btn_row = ttk.Frame(fu_container)
-        fu_btn_row.pack(fill=tk.X)
-
-        ttk.Label(fu_btn_row, text="Follow-Up Sender Email:").pack(side=tk.LEFT)
-        self.fu_sender_choice_var = tk.StringVar(
-            value="Auto (Match Row / Active C2C or W2 Email)"
-        )
-        self.fu_sender_combo = ttk.Combobox(
-            fu_btn_row,
-            textvariable=self.fu_sender_choice_var,
-            state="readonly",
-            width=42,
-        )
-        self.fu_sender_combo.pack(side=tk.LEFT, padx=(6, 12))
-
+        # 3. Follow-up
+        fu_card = make_card(bottom, "Follow-up", "Replies in the original thread · {subject} {date} {signature}")
+        fu_row = ttk.Frame(fu_card.body)
+        fu_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(S(10), 0))
         self.followup_btn = ttk.Button(
-            fu_btn_row,
-            text="📩 Send Threaded Follow-Up to Selected Application(s)",
-            command=self._send_selected_followups,
+            fu_row, text="Send follow-up", style="Accent.TButton", command=self._send_selected_followups
         )
-        self.followup_btn.pack(side=tk.RIGHT, ipadx=12, ipady=4)
-
-        history_paned.add(fu_container, weight=2)
+        self.followup_btn.pack(side=tk.RIGHT)
+        Tooltip(self.followup_btn, "Sends to every selected row in the table above")
+        ttk.Label(fu_row, text="From", style="Field.TLabel").pack(side=tk.LEFT)
+        self.fu_sender_choice_var = tk.StringVar(value="Auto (Match Row / Active C2C or W2 Email)")
+        self.fu_sender_combo = ttk.Combobox(fu_row, textvariable=self.fu_sender_choice_var, state="readonly", width=30)
+        self.fu_sender_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(S(8), S(10)))
+        fu_box = ModernText(fu_card.body, height=4)
+        fu_box.pack(fill=tk.BOTH, expand=True)
+        self.followup_text = fu_box.text
+        self.followup_text.insert("1.0", self.config.get("followup_template", DEFAULT_FOLLOWUP_TEMPLATE))
+        bottom.add(fu_card, weight=1)
 
     def _get_first_selected_history_row(self) -> dict | None:
         selected_ids = self.history_tree.selection()
@@ -3531,65 +4540,41 @@ class MedhAIApp:
             target_box_name = "C2C (Corp-to-Corp)"
 
         self.notebook.select(0)
-        self._log(f"🔁 Loaded saved JD from history back into Tab 1 ({target_box_name} box).")
+        self._log(f"🔁 Loaded saved JD from history back into Applications ({target_box_name}).")
 
     def _open_selected_jd_popup(self) -> None:
         row = self._get_first_selected_history_row()
         if not row:
-            messagebox.showinfo(
-                "Select a Row", "Please select an application row in the table first."
-            )
+            messagebox.showinfo("Select a row", "Please select an application in the table first.")
             return
 
-        win = tk.Toplevel(self.root)
         subj = row.get("subject", "Saved JD")
-        win.title(f"📄 Saved Job Description Reference — {subj}")
-        win.geometry("880x680")
-
-        top_info = tk.Frame(win, bg="#0f172a", padx=12, pady=8)
-        top_info.pack(fill=tk.X)
-
-        meta_str = (
-            f"📅 {row.get('timestamp', '')}   |   "
-            f"🏷 {row.get('emp_type', '')}   |   "
-            f"✉ To: {row.get('recipient_email', '')}   |   "
-            f"📎 {row.get('attachment_name', '')}"
+        win = self._themed_toplevel(f"Job description — {subj}", 900, 700)
+        frame = ttk.Frame(win, style="App.TFrame", padding=S(20))
+        frame.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(frame, text=subj or "Saved job description", style="PageTitle.TLabel", wraplength=S(840)).pack(
+            anchor="w"
         )
-        tk.Label(
-            top_info,
-            text=meta_str,
-            font=("Segoe UI", 10, "bold"),
-            fg="#38bdf8",
-            bg="#0f172a",
-            anchor="w",
-        ).pack(fill=tk.X)
-        tk.Label(
-            top_info,
-            text=f"Subject: {subj}",
-            font=("Segoe UI", 10, "bold"),
-            fg="#f8fafc",
-            bg="#0f172a",
-            anchor="w",
-        ).pack(fill=tk.X, pady=(2, 0))
-
-        txt = scrolledtext.ScrolledText(
-            win,
-            wrap=tk.WORD,
-            font=("Consolas", 11),
-            bg="#0b1120",
-            fg="#e2e8f0",
-            padx=10,
-            pady=10,
+        meta = "   ·   ".join(
+            v
+            for v in (
+                row.get("timestamp", ""),
+                row.get("emp_type", ""),
+                f"To {row.get('recipient_email', '')}" if row.get("recipient_email") else "",
+                row.get("attachment_name", ""),
+            )
+            if v
         )
-        txt.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        ttk.Label(frame, text=meta, style="PageSub.TLabel").pack(anchor="w", pady=(S(4), S(14)))
+
+        box = ModernText(frame, mono=True, font=(FONTS["mono_family"], 11))
+        box.pack(fill=tk.BOTH, expand=True)
         jd_val = (row.get("jd_text") or "").strip()
-        txt.insert(
+        box.text.insert(
             "1.0",
-            jd_val
-            if jd_val
-            else "(No JD text was stored for this older record. All new submissions save the full JD automatically.)",
+            jd_val or "(No job description was stored for this older record. New submissions save it automatically.)",
         )
-        txt.configure(state=tk.DISABLED)
+        box.text.configure(state=tk.DISABLED)
 
     def _browse_custom_csv(self) -> None:
         prev_cwd = os.getcwd()
@@ -3608,7 +4593,7 @@ class MedhAIApp:
         if file_path:
             self.config["custom_csv_path"] = file_path
             save_config(self.config)
-            self._refresh_history_table()
+            self._refresh_history_table(force_rescan=True)
             self._log(f"Linked CSV history file: {file_path}")
 
     def _open_csv_in_excel(self) -> None:
@@ -3630,17 +4615,35 @@ class MedhAIApp:
                 "CSV Location", f"CSV file path:\n{csv_path}\n\n({exc})"
             )
 
-    def _refresh_history_table(self) -> None:
+    def _refresh_history_table(self, force_rescan: bool = False) -> None:
         if not hasattr(self, "history_tree"):
             return
-        for item in self.history_tree.get_children():
-            self.history_tree.delete(item)
-        rows = load_sent_history(self.config)
+        rows = load_sent_history(self.config, force_rescan=force_rescan)
         self._history_rows_cache = list(reversed(rows))
+        self._render_history_rows(keep_selection=False)
+        if hasattr(self, "csv_status_var"):
+            self.csv_status_var.set(
+                f"{get_active_csv_path(self.config)}  ·  {len(rows)} application(s)"
+            )
+
+    def _render_history_rows(self, keep_selection: bool = False) -> None:
+        tree = self.history_tree
+        previous = tree.selection() if keep_selection else ()
+        tree.delete(*tree.get_children())
+        query = (self.history_filter_var.get() if hasattr(self, "history_filter_var") else "").strip().lower()
+
+        shown = 0
         for idx, r in enumerate(self._history_rows_cache):
+            if query:
+                haystack = " ".join(str(r.get(k, "")) for k in CSV_HEADERS if k != "message_id").lower()
+                if query not in haystack:
+                    continue
             raw_jd = (r.get("jd_text") or "").strip()
-            one_line_jd = " ".join(raw_jd.split())[:100] if raw_jd else "(No JD saved)"
-            self.history_tree.insert(
+            one_line_jd = " ".join(raw_jd.split())[:120] if raw_jd else "—"
+            tags = ["odd" if shown % 2 else "even"]
+            if "DRY RUN" in (r.get("emp_type") or "").upper():
+                tags.append("dry")
+            tree.insert(
                 "",
                 tk.END,
                 iid=str(idx),
@@ -3654,18 +4657,25 @@ class MedhAIApp:
                     r.get("edits_count", "0"),
                     one_line_jd,
                 ),
+                tags=tuple(tags),
             )
-        active_p = get_active_csv_path(self.config)
-        if hasattr(self, "csv_status_var"):
-            self.csv_status_var.set(
-                f"📄 Active CSV: {active_p}  —  {len(rows)} application(s) loaded (with preserved JDs)"
+            shown += 1
+
+        keep = [iid for iid in previous if tree.exists(iid)]
+        children = tree.get_children()
+        if keep:
+            tree.selection_set(keep)
+        elif children:
+            tree.selection_set(children[0])
+        else:
+            self.jd_ref_meta_var.set(
+                "No applications match your search." if query else "No applications recorded yet."
             )
-        if self._history_rows_cache:
-            try:
-                self.history_tree.selection_set("0")
-                self._on_history_row_selected()
-            except Exception:
-                pass
+            self.saved_jd_viewer.configure(state=tk.NORMAL)
+            self.saved_jd_viewer.delete("1.0", tk.END)
+            self.saved_jd_viewer.configure(state=tk.DISABLED)
+            return
+        self._on_history_row_selected()
 
     def _get_all_configured_passwords(self) -> list[str]:
         pws = []
@@ -3739,7 +4749,7 @@ class MedhAIApp:
         preferred_email_or_label: str = "",
         emp_type: str = "",
     ) -> tuple[str, str]:
-        """Unified credential resolver used by Tab 1 Auto-Send, Tab 2 Test, and Tab 3 Follow-Up."""
+        """Unified credential resolver used by sending, account tests, and follow-ups."""
         accounts_map = self._get_accounts_map()
         pref = (preferred_email_or_label or "").strip()
 
@@ -3794,6 +4804,12 @@ class MedhAIApp:
                 self.w2_sender_choice_var.set(
                     w2_cand if accounts_map[w2_cand][0] else fallback_lbl
                 )
+
+        if hasattr(self, "extra_accounts_var"):
+            extras = [em for lbl, (em, _pw) in accounts_map.items() if lbl.startswith("Extra Email") and em]
+            self.extra_accounts_var.set(
+                "Saved: " + ", ".join(extras) if extras else "No additional accounts saved."
+            )
 
         if hasattr(self, "fu_sender_combo"):
             auto_lbl = "Auto (Match Row / Active C2C or W2 Email)"
@@ -3854,179 +4870,156 @@ class MedhAIApp:
         self._sync_config_from_ui()
         self._log("Cleared extra sender accounts.")
 
-    def _open_password_test_window(
-        self, email_key: str, password_key: str, account_label: str
-    ) -> None:
+    def _open_password_test_window(self, email_key: str, password_key: str, account_label: str) -> None:
         """
-        Exact private password popup window from GMAIL-TEST-PASSWORD-WINDOW-V2:
-        - Captures the 16-character App Password in a fresh, empty `tk.Entry`.
-        - Verifies `len(password) == 16` after `"".join(password_var.get().split())`.
-        - Tests both Port 465 (SSL) and Port 587 (STARTTLS) against `smtp.gmail.com`.
-        - Automatically saves the verified 16-character password into Tab 2 and `~/.medhai_config.json`!
+        Private App Password popup: captures the password in a fresh entry, checks its length
+        (16 characters for Gmail), tests SMTP login on Port 465 (SSL) and Port 587 (STARTTLS)
+        in the background, and saves it into Settings and `~/.medhai_config.json` on success.
         """
         current_email = "".join(self.setting_vars[email_key].get().split()).strip("\"'")
         if not current_email:
             messagebox.showwarning(
-                "Enter Email First",
+                "Enter email first",
                 f"Please enter the {account_label} email address first.",
                 parent=self.root,
             )
             return
 
-        win = tk.Toplevel(self.root)
-        win.title(f"Gmail SMTP Test & Save — {current_email}")
+        is_gmail = _is_gmail_address(current_email)
+        smtp_host = "smtp.gmail.com" if is_gmail else (self.smtp_server_var.get().strip() or "smtp.gmail.com")
+
+        win = self._themed_toplevel(f"Set & test password — {current_email}", 540, 330, modal=True)
         win.resizable(False, False)
-        win.transient(self.root)
-        win.grab_set()
+        frame = ttk.Frame(win, style="App.TFrame", padding=S(20))
+        frame.pack(fill=tk.BOTH, expand=True)
+        card = make_card(frame, account_label, current_email)
+        card.pack(fill=tk.BOTH, expand=True)
+        body = card.body
 
-        frame = tk.Frame(win, padx=20, pady=20)
-        frame.pack(fill="both", expand=True)
-
-        tk.Label(
-            frame,
-            text=f"Account: {current_email}",
-            font=("Segoe UI", 10, "bold"),
-            anchor="w",
-        ).pack(fill="x")
-
-        tk.Label(
-            frame,
+        ttk.Label(
+            body,
             text=(
-                "Paste your generated 16-character Google App Password below.\n"
-                "Do not enter your normal Gmail password.\n"
-                "Clicking 'Run Test & Save' tests Port 465 (SSL) & Port 587 (STARTTLS) and saves it."
+                "Paste your 16-character Google App Password — not your normal Gmail password."
+                if is_gmail
+                else f"Paste the SMTP / app password for this account. It will be tested against {smtp_host}."
             ),
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(10, 10))
+            style="Muted.TLabel",
+            wraplength=S(440),
+            justify=tk.LEFT,
+        ).pack(anchor="w", pady=(0, S(10)))
 
         password_var = tk.StringVar(value="")
-        entry = tk.Entry(
-            frame,
-            textvariable=password_var,
-            show="*",
-            width=38,
-            font=("Segoe UI", 11),
-        )
-        entry.pack(fill="x")
+        entry = ttk.Entry(body, textvariable=password_var, show="•", font=FONTS["ui"])
+        entry.pack(fill=tk.X)
 
         show_password = tk.BooleanVar(value=False)
-
-        def toggle_visibility():
-            entry.configure(show="" if show_password.get() else "*")
-
-        tk.Checkbutton(
-            frame,
-            text="Show password — keep private",
+        ttk.Checkbutton(
+            body,
+            text="Show password",
             variable=show_password,
-            command=toggle_visibility,
-        ).pack(anchor="w", pady=(5, 10))
+            command=lambda: entry.configure(show="" if show_password.get() else "•"),
+        ).pack(anchor="w", pady=(S(8), S(8)))
 
-        status_var = tk.StringVar(value="Ready to test Port 465 (SSL) and Port 587 (STARTTLS).")
-        tk.Label(
-            frame,
-            textvariable=status_var,
-            font=("Consolas", 9),
-            fg="#1e40af",
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(0, 10))
+        status_var = tk.StringVar(value=f"Ready to test {smtp_host} on ports 465 (SSL) and 587 (STARTTLS).")
+        ttk.Label(body, textvariable=status_var, style="Muted.TLabel", wraplength=S(440), justify=tk.LEFT).pack(
+            anchor="w", fill=tk.X
+        )
 
-        def submit(_event=None):
-            password = "".join(password_var.get().split()).strip("\"'")
-            if len(password) != 16:
-                messagebox.showerror(
-                    "Check app password",
-                    (
-                        f"Received {len(password)} characters after removing whitespace.\n\n"
-                        "Expected exactly 16 characters.\n"
-                        "Paste only the generated app password, without quotation marks."
-                    ),
-                    parent=win,
-                )
-                entry.focus_set()
+        buttons = ttk.Frame(body)
+        buttons.pack(fill=tk.X, side=tk.BOTTOM, pady=(S(14), 0))
+        state = {"busy": False}
+
+        def finish(password: str, results: dict, err_details: list) -> None:
+            state["busy"] = False
+            if not win.winfo_exists():
                 return
-
-            status_var.set("Testing smtp.gmail.com on Port 465 (SSL) and Port 587 (STARTTLS)...")
-            win.update_idletasks()
-
-            results = {}
-            err_details = []
-            for port in (465, 587):
-                try:
-                    srv = _connect_and_authenticate_single_port(
-                        smtp_host="smtp.gmail.com",
-                        port=port,
-                        sender_email=current_email,
-                        password=password,
-                        use_verified_ssl=True,
-                        log_fn=self._log,
-                    )
-                    try:
-                        srv.quit()
-                    except Exception:
-                        pass
-                    results[port] = True
-                except smtplib.SMTPAuthenticationError as auth_err:
-                    results[port] = False
-                    err_details.append(
-                        f"Port {port}: SMTP {auth_err.smtp_code} — {_response_text(auth_err.smtp_error)}"
-                    )
-                except Exception as exc:
-                    results[port] = False
-                    err_details.append(f"Port {port}: {type(exc).__name__}: {exc}")
-
+            run_btn.configure(state=tk.NORMAL)
             if any(results.values()):
-                # Save verified 16-char password directly into UI & config
                 self.setting_vars[password_key].set(password)
                 _WORKING_SMTP_STRATEGY.clear()
                 self._sync_config_from_ui()
                 summary_lines = [
                     f"Account: {current_email}",
-                    "Password length check passed: 16 characters.",
                     f"Port 465 (SSL): {'SUCCESS' if results.get(465) else 'FAILED'}",
                     f"Port 587 (STARTTLS): {'SUCCESS' if results.get(587) else 'FAILED'}",
                     "",
-                    "✅ Saved verified 16-character App Password to configuration!",
+                    "✅ Password verified and saved.",
                 ]
-                self._log("\n=== Gmail SMTP Test & Save ===\n" + "\n".join(summary_lines))
-                messagebox.showinfo(
-                    "SUCCESS — Credentials Accepted & Saved",
-                    "\n".join(summary_lines),
-                    parent=win,
-                )
+                self._log("\n=== SMTP Test & Save ===\n" + "\n".join(summary_lines))
+                messagebox.showinfo("Password saved", "\n".join(summary_lines), parent=win)
                 password_var.set("")
                 win.destroy()
             else:
                 fail_msg = (
-                    f"Gmail rejected login for {current_email} on both Port 465 and Port 587.\n\n"
-                    + "\n".join(err_details)
+                    f"{smtp_host} rejected or could not complete login for {current_email} "
+                    "on both Port 465 and Port 587.\n\n" + "\n".join(err_details)
                 )
-                status_var.set("Authentication failed — see details.")
-                self._log("\n=== Gmail SMTP Test Failed ===\n" + fail_msg)
-                messagebox.showerror("Authentication Failed", fail_msg, parent=win)
+                status_var.set("Login failed — see details.")
+                self._log("\n=== SMTP Test Failed ===\n" + fail_msg)
+                messagebox.showerror("Authentication failed", fail_msg, parent=win)
                 entry.focus_set()
+
+        def submit(_event=None):
+            if state["busy"]:
+                return
+            password = "".join(password_var.get().split()).strip("\"'")
+            if not password or (is_gmail and len(password) != 16):
+                messagebox.showerror(
+                    "Check app password",
+                    f"Received {len(password)} characters after removing spaces.\n\n"
+                    + ("Expected exactly 16 characters. " if is_gmail else "")
+                    + "Paste only the generated app password, without quotation marks.",
+                    parent=win,
+                )
+                entry.focus_set()
+                return
+
+            state["busy"] = True
+            run_btn.configure(state=tk.DISABLED)
+            status_var.set(f"Testing {smtp_host} on ports 465 and 587…")
+
+            def worker():
+                results = {}
+                err_details = []
+                for port in (465, 587):
+                    try:
+                        srv = _connect_and_authenticate_single_port(
+                            smtp_host=smtp_host,
+                            port=port,
+                            sender_email=current_email,
+                            password=password,
+                            use_verified_ssl=True,
+                            log_fn=self._log,
+                        )
+                        try:
+                            srv.quit()
+                        except Exception:
+                            pass
+                        results[port] = True
+                    except smtplib.SMTPAuthenticationError as auth_err:
+                        results[port] = False
+                        err_details.append(
+                            f"Port {port}: SMTP {auth_err.smtp_code} — {_response_text(auth_err.smtp_error)}"
+                        )
+                    except Exception as exc:
+                        results[port] = False
+                        err_details.append(f"Port {port}: {type(exc).__name__}: {exc}")
+                self.root.after(0, lambda: finish(password, results, err_details))
+
+            threading.Thread(target=worker, daemon=True).start()
 
         def cancel():
             password_var.set("")
             win.destroy()
 
-        buttons = tk.Frame(frame)
-        buttons.pack(fill="x")
-        tk.Button(
-            buttons,
-            text="Run Test & Save",
-            command=submit,
-            width=16,
-        ).pack(side="left")
-        tk.Button(
-            buttons,
-            text="Cancel",
-            command=cancel,
-            width=10,
-        ).pack(side="right")
+        run_btn = ttk.Button(buttons, text="Test & save", style="Accent.TButton", command=submit)
+        run_btn.pack(side=tk.RIGHT)
+        ttk.Button(buttons, text="Cancel", style="CardGhost.TButton", command=cancel).pack(
+            side=tk.RIGHT, padx=(0, S(8))
+        )
 
         win.bind("<Return>", submit)
+        win.bind("<Escape>", lambda _e: cancel())
         win.protocol("WM_DELETE_WINDOW", cancel)
         win.after(100, entry.focus_set)
 
@@ -4045,7 +5038,7 @@ class MedhAIApp:
             messagebox.showwarning(
                 "No Email Configured",
                 "Please enter at least one sender email address and its 16-character App Password first "
-                "(or click '🔑 Set & Test' next to your email in Tab 2).",
+                "(or use 'Set & test' under AI & Settings → Sender accounts).",
             )
             return
 
@@ -4116,7 +5109,7 @@ class MedhAIApp:
         if not configured:
             messagebox.showwarning(
                 "No Email Configured",
-                "Please configure at least one email address and its 16-character App Password in Tab 2 first.",
+                "Please configure at least one email address and its App Password under AI & Settings first.",
             )
             return
 
@@ -4135,11 +5128,12 @@ class MedhAIApp:
                         body=(
                             f"Hi,\n\n"
                             f"This is a live test email sent from your MedhAI application "
-                            f"using {em} via smtp.gmail.com.\n\n"
-                            f"Your SMTP configuration and 16-character App Password are working properly!"
+                            f"using {em}.\n\n"
+                            f"Your SMTP configuration and App Password are working properly!"
                         ),
                         attachment_path="",
                         log_fn=self._log,
+                        allow_insecure_tls=bool(self.config.get("allow_insecure_smtp_tls")),
                     )
                     dt = time.perf_counter() - t0
                     results.append(
@@ -4179,13 +5173,21 @@ class MedhAIApp:
             target_var.set(file_path)
             self.config[config_key] = file_path
             save_config(self.config)
-            self._refresh_history_table()
+            self._refresh_history_table(force_rescan=True)
             self._log(f"Saved default resume for {config_key}: {file_path}")
 
     def _sync_config_from_ui(self) -> None:
+        email_for_password = {
+            "c2c_sender_app_password": "c2c_sender_email",
+            "w2_sender_app_password": "w2_sender_email",
+        }
         for key, var in self.setting_vars.items():
             if "password" in key.lower():
-                raw_v = _clean_16char_app_password(var.get(), is_gmail=True)
+                em_key = email_for_password.get(key, "")
+                em_val = self.setting_vars[em_key].get() if em_key in self.setting_vars else ""
+                # Only apply Gmail-specific 16-character healing to Gmail accounts; other
+                # providers' passwords must be kept exactly as entered.
+                raw_v = _clean_16char_app_password(var.get(), is_gmail=_is_gmail_address(em_val))
             else:
                 raw_v = "".join(var.get().split()).strip("\"'")
             if var.get() != raw_v:
@@ -4200,17 +5202,17 @@ class MedhAIApp:
         deduped_extras = []
         for item in self.config.get("extra_gmail_accounts", []):
             em = "".join(str(item.get("email") or "").split()).strip("\"'")
-            pw = _clean_16char_app_password(item.get("app_password") or "", is_gmail=True)
+            pw = _clean_16char_app_password(item.get("app_password") or "", is_gmail=_is_gmail_address(em))
             if not em:
                 continue
             em_low = em.lower()
             if c2c_em and em_low == c2c_em:
-                if not c2c_pw and len(pw) == 16:
+                if not c2c_pw and pw:
                     self.config["c2c_sender_app_password"] = pw
                     self.setting_vars["c2c_sender_app_password"].set(pw)
                 continue
             if w2_em and em_low == w2_em:
-                if not w2_pw and len(pw) == 16:
+                if not w2_pw and pw:
                     self.config["w2_sender_app_password"] = pw
                     self.setting_vars["w2_sender_app_password"].set(pw)
                 continue
@@ -4233,8 +5235,12 @@ class MedhAIApp:
         self.config["custom_ai_base_url"] = self.custom_url_var.get().strip()
         self.config["cross_provider_fallback"] = self.cross_fallback_var.get()
         self.config["smtp_server"] = self.smtp_server_var.get().strip() or "smtp.gmail.com"
-        self.config["smtp_port"] = int(self.smtp_port_var.get().strip() or 587)
-        self.config["batch_delay_seconds"] = float(self.batch_delay_var.get().strip() or 2)
+        port = _safe_int(self.smtp_port_var.get(), 587)
+        self.config["smtp_port"] = port if 0 < port < 65536 else 587
+        self.config["batch_delay_seconds"] = max(0.0, _safe_float(self.batch_delay_var.get(), 2.0))
+        self.smtp_port_var.set(str(self.config["smtp_port"]))
+        self.batch_delay_var.set(f"{self.config['batch_delay_seconds']:g}")
+        self.config["allow_insecure_smtp_tls"] = bool(self.allow_insecure_tls_var.get())
 
         self.config["c2c_resume_path"] = self.c2c_resume_var.get().strip()
         self.config["w2_resume_path"] = self.w2_resume_var.get().strip()
@@ -4248,9 +5254,7 @@ class MedhAIApp:
         self.config["w2_signature"] = self.w2_sig_text.get("1.0", tk.END).strip()
         self.config["followup_template"] = self.followup_text.get("1.0", tk.END).strip()
         self.config["gem_instructions"] = self.gem_text.get("1.0", tk.END).strip()
-        self.config["resume_tailor_instructions"] = self.tailor_text.get(
-            "1.0", tk.END
-        ).strip()
+        self.config["resume_tailor_instructions"] = self.tailor_text.get("1.0", tk.END).strip()
         self.config["dry_run"] = self.dry_run_var.get()
         self.config["review_before_send"] = self.review_popup_var.get()
         self.config["duplicate_guard"] = self.dup_guard_var.get()
@@ -4258,11 +5262,12 @@ class MedhAIApp:
         save_config(self.config)
         self._refresh_sender_dropdowns()
         self._update_pw_length_badges()
+        self._update_sidebar_status()
 
     def _save_all_settings(self) -> None:
         _WORKING_SMTP_STRATEGY.clear()
         self._sync_config_from_ui()
-        self._refresh_history_table()
+        self._refresh_history_table(force_rescan=True)
         messagebox.showinfo("Settings Saved", f"Configuration saved to {CONFIG_PATH}")
 
     def _clear_jds(self) -> None:
@@ -4294,14 +5299,15 @@ class MedhAIApp:
         if not self._is_running:
             return
         elapsed = time.perf_counter() - self._run_start_time
-        self.big_timer_var.set(f"⏱ {elapsed:04.1f}s")
-        self.status_label_var.set(f"⚡ {self._current_step_text}  [{elapsed:.1f}s]")
+        self.big_timer_var.set(f"{elapsed:04.1f}s")
+        self.status_label_var.set(self._current_step_text)
         self.root.after(150, self._tick_timer)
 
     def _on_cancel(self) -> None:
         self._cancel_requested = True
         self._log("🛑 Stop requested — finishing current network call and halting...")
-        self.status_label_var.set("🛑 Stopping...")
+        self._current_step_text = "Stopping after the current step…"
+        self.status_label_var.set(self._current_step_text)
 
     def _ask_yes_no_main_thread(self, title: str, prompt: str) -> bool:
         result_holder = {"ans": False}
@@ -4329,54 +5335,60 @@ class MedhAIApp:
         done_event = threading.Event()
 
         def _open_modal():
-            win = tk.Toplevel(self.root)
-            win.title(f"Quick Review & Edit — [{emp_type}]")
-            win.geometry("760x620")
-            win.transient(self.root)
-            win.grab_set()
-
-            frm = ttk.Frame(win, padding=10)
+            dry = bool(self.config.get("dry_run"))
+            win = self._themed_toplevel(f"Review email — {emp_type}", 860, 760, modal=True)
+            frm = ttk.Frame(win, style="App.TFrame", padding=S(20))
             frm.pack(fill=tk.BOTH, expand=True)
 
+            ttk.Label(frm, text="Review before sending", style="PageTitle.TLabel").pack(anchor="w")
             ttk.Label(
                 frm,
-                text=f"From Email: {sender_email}   |   Resume: {os.path.basename(attachment_path)} ({len(applied_edits)} skill/point edits)",
-                font=("Segoe UI", 9, "bold"),
-            ).pack(anchor="w", pady=(0, 6))
+                text=f"{emp_type}   ·   From {sender_email or '(not configured)'}   ·   "
+                f"{os.path.basename(attachment_path)} ({len(applied_edits)} resume edit(s))",
+                style="PageSub.TLabel",
+            ).pack(anchor="w", pady=(S(4), S(14)))
 
-            rec_row = ttk.Frame(frm)
-            rec_row.pack(fill=tk.X, pady=2)
-            ttk.Label(rec_row, text="To (Recruiter):", width=16).pack(side=tk.LEFT)
+            btn_bar = ttk.Frame(frm, style="App.TFrame")
+            btn_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(S(14), 0))
+
+            card = make_card(frm)
+            card.pack(fill=tk.BOTH, expand=True)
+            b = card.body
+            b.columnconfigure(1, weight=1)
+
+            ttk.Label(b, text="To", style="Field.TLabel").grid(row=0, column=0, sticky="w", padx=(0, S(14)), pady=S(5))
             rec_var = tk.StringVar(value=recipient_email)
-            ttk.Entry(rec_row, textvariable=rec_var).pack(
-                side=tk.LEFT, fill=tk.X, expand=True
+            ttk.Entry(b, textvariable=rec_var).grid(row=0, column=1, sticky="ew", pady=S(5))
+            ttk.Label(b, text="Subject", style="Field.TLabel").grid(
+                row=1, column=0, sticky="w", padx=(0, S(14)), pady=S(5)
             )
-
-            sub_row = ttk.Frame(frm)
-            sub_row.pack(fill=tk.X, pady=2)
-            ttk.Label(sub_row, text="Subject:", width=16).pack(side=tk.LEFT)
             sub_var = tk.StringVar(value=subject)
-            ttk.Entry(sub_row, textvariable=sub_var).pack(
-                side=tk.LEFT, fill=tk.X, expand=True
-            )
+            ttk.Entry(b, textvariable=sub_var).grid(row=1, column=1, sticky="ew", pady=S(5))
 
-            ttk.Label(
-                frm, text="Email Body (Sent as Rich HTML + Plain Text — Zero '**' Asterisks):"
-            ).pack(anchor="w", pady=(6, 2))
-            body_txt = scrolledtext.ScrolledText(
-                frm, wrap=tk.WORD, height=18, font=("Consolas", 10)
-            )
-            body_txt.pack(fill=tk.BOTH, expand=True)
-            body_txt.insert("1.0", body)
+            ttk.Label(b, text="Message", style="Field.TLabel").grid(row=2, column=0, columnspan=2, sticky="w", pady=(S(10), S(4)))
+            body_box = ModernText(b, height=14)
+            body_box.grid(row=3, column=0, columnspan=2, sticky="nsew")
+            body_box.text.insert("1.0", body)
+            b.rowconfigure(3, weight=3)
 
-            btn_bar = ttk.Frame(frm)
-            btn_bar.pack(fill=tk.X, pady=(10, 0))
+            if applied_edits:
+                ttk.Label(b, text=f"Resume changes ({len(applied_edits)})", style="Field.TLabel").grid(
+                    row=4, column=0, columnspan=2, sticky="w", pady=(S(12), S(4))
+                )
+                edits_box = ModernText(b, height=5, font=FONTS["mono_small"])
+                edits_box.grid(row=5, column=0, columnspan=2, sticky="nsew")
+                lines = []
+                for i, e in enumerate(applied_edits, 1):
+                    lines.append(f"{i}. [{e.get('action', 'EDIT')}] {e.get('replacement_text', '')}")
+                edits_box.text.insert("1.0", "\n".join(lines))
+                edits_box.text.configure(state=tk.DISABLED)
+                b.rowconfigure(5, weight=1)
 
             def _approve():
                 result_holder["data"] = {
                     "recipient_email": rec_var.get().strip(),
                     "subject": sub_var.get().strip(),
-                    "body": body_txt.get("1.0", tk.END).strip(),
+                    "body": body_box.text.get("1.0", tk.END).strip(),
                 }
                 win.destroy()
                 done_event.set()
@@ -4387,10 +5399,13 @@ class MedhAIApp:
                 done_event.set()
 
             win.protocol("WM_DELETE_WINDOW", _skip)
-            ttk.Button(btn_bar, text="Skip This JD", command=_skip).pack(side=tk.LEFT)
+            ttk.Button(btn_bar, text="Skip this JD", style="Ghost.TButton", command=_skip).pack(side=tk.LEFT)
             ttk.Button(
-                btn_bar, text="✅ Approve & Send Email Now", command=_approve
-            ).pack(side=tk.RIGHT, ipadx=10, ipady=3)
+                btn_bar,
+                text="Approve" if dry else "Approve & send",
+                style="Accent.TButton",
+                command=_approve,
+            ).pack(side=tk.RIGHT)
 
         self.root.after(0, _open_modal)
         done_event.wait()
@@ -4483,10 +5498,109 @@ class MedhAIApp:
         self._run_start_time = time.perf_counter()
         self.submit_btn.configure(state=tk.DISABLED)
         self.cancel_btn.configure(state=tk.NORMAL)
+        self.progress_bar.configure(mode="indeterminate")
         self.progress_bar.start(12)
         self._tick_timer()
 
         threading.Thread(target=self._process_tasks_streaming, args=(tasks,), daemon=True).start()
+
+    def _prepare_task(self, idx: int, total_tasks: int, task: dict, tlog: "_TaskLog") -> dict:
+        """Steps 1-3 for one JD (resume read, AI call, resume edits, PDF). Runs ahead in the background."""
+        task_t0 = time.perf_counter()
+        emp_type = task["emp_type"]
+        jd_text = task["jd_text"]
+        resume_path = task["resume_path"]
+        should_tailor = task["should_tailor"]
+        convert_pdf = task["convert_pdf"]
+        custom_note = task["custom_note"]
+        sender_email = task["sender_email"]
+        signature_block = task["signature_block"]
+        active_prov = self.config.get("ai_provider", "Google Gemini")
+        active_mod = self.config.get("provider_models", {}).get(active_prov, "")
+
+        # Step 1: Fast Resume Read & Regex Email Scan
+        tlog.status(
+            f"[{idx}/{total_tasks}] {emp_type}: Step 1/4 — Reading resume & extracting email"
+        )
+        plain_res, _ = get_cached_resume_data(resume_path)
+        true_yrs = detect_resume_true_years(plain_res)
+        regex_emails = extract_emails_regex(jd_text, sender_email=sender_email)
+        tlog.log(
+            f"  • [{time.perf_counter() - task_t0:.1f}s] Step 1/4: Resume loaded "
+            f"(Locked Experience: {true_yrs or 'preserved'} yrs). "
+            f"Regex email(s): {', '.join(regex_emails) if regex_emails else 'will extract via AI'}"
+        )
+
+        if self._cancel_requested:
+            raise _TaskCancelled()
+
+        # Step 2: Universal Single-Shot AI Call with Auto-Failover
+        tlog.status(
+            f"[{idx}/{total_tasks}] {emp_type}: Step 2/4 — Calling {active_prov} ({active_mod})"
+        )
+        tlog.log(
+            f"  • [{time.perf_counter() - task_t0:.1f}s] Step 2/4: Calling {active_prov} ({active_mod})..."
+        )
+        ai_out = process_jd_single_shot_ai(
+            config=self.config,
+            employment_type=emp_type,
+            jd_text=jd_text,
+            resume_path=resume_path,
+            should_tailor=should_tailor,
+            custom_note=custom_note,
+            signature_block=signature_block,
+            log_fn=tlog.log,
+        )
+        tlog.log(
+            f"  • [{time.perf_counter() - task_t0:.1f}s] Step 2/4: "
+            f"[{ai_out['provider_used']} -> {ai_out['model_used']}] generated email & skill plan!"
+        )
+
+        if self._cancel_requested:
+            raise _TaskCancelled()
+
+        # Step 3: Apply 80%+ JD Skill Additions & Updates + Optional PDF Export
+        attachment_to_send = resume_path
+        applied_edits = []
+        if (should_tailor or custom_note) and ai_out.get("edits"):
+            tlog.status(
+                f"[{idx}/{total_tasks}] {emp_type}: Step 3/4 — Applying format-locked skill additions & updates"
+            )
+            attachment_to_send, applied_edits = apply_surgical_edits_to_resume_copy(
+                source_resume_path=resume_path,
+                employment_type=emp_type,
+                edits=ai_out["edits"],
+            )
+            if applied_edits:
+                added_cnt = sum(
+                    1 for e in applied_edits if "ADDED" in e.get("action", "")
+                )
+                upd_cnt = len(applied_edits) - added_cnt
+                tlog.log(
+                    f"  • [{time.perf_counter() - task_t0:.1f}s] Step 3/4: Applied {len(applied_edits)} skill/point change(s) "
+                    f"({added_cnt} new bullet(s) added, {upd_cnt} skill/point line(s) updated — Experience & Format Locked):"
+                )
+                for e_idx, edit in enumerate(applied_edits, 1):
+                    tag = edit.get("action", "EDIT")
+                    tlog.log(
+                        f"      [{e_idx}] [{tag}] '{edit['original_text']}'\n"
+                        f"          -> '{edit['replacement_text']}'"
+                    )
+
+        if convert_pdf and attachment_to_send.lower().endswith(".docx"):
+            tlog.status(
+                f"[{idx}/{total_tasks}] {emp_type}: Step 3/4 — Converting .docx to .pdf"
+            )
+            with _PDF_CONVERT_LOCK:  # Word/LibreOffice must not run two conversions at once
+                attachment_to_send = convert_docx_to_pdf_fast(attachment_to_send)
+
+        return {
+            "task_t0": task_t0,
+            "regex_emails": regex_emails,
+            "ai_out": ai_out,
+            "attachment_to_send": attachment_to_send,
+            "applied_edits": applied_edits,
+        }
 
     def _process_tasks_streaming(self, tasks: list[dict]) -> None:
         batch_start = time.perf_counter()
@@ -4495,6 +5609,17 @@ class MedhAIApp:
         active_prov = self.config.get("ai_provider", "Google Gemini")
         active_mod = self.config.get("provider_models", {}).get(active_prov, "")
         all_pws = self._get_all_configured_passwords()
+        allow_insecure_tls = bool(self.config.get("allow_insecure_smtp_tls"))
+        counts = {"sent": 0, "preview": 0, "failed": 0}
+        smtp_pool = SmtpConnectionPool()
+        # Upcoming JDs are prepared (AI + resume edits) in the background while the current one
+        # is reviewed / sent / waits out the batch delay. Emails still go out one at a time, in order.
+        prep_pool = ThreadPoolExecutor(max_workers=PREFETCH_WORKERS, thread_name_prefix="medhai-prep")
+        loggers = [_TaskLog(self) for _ in tasks]
+        futures = [
+            prep_pool.submit(self._prepare_task, i + 1, total_tasks, task, loggers[i])
+            for i, task in enumerate(tasks)
+        ]
 
         try:
             self._log("=" * 78)
@@ -4508,97 +5633,27 @@ class MedhAIApp:
                     self._log("🛑 Stopped by user.")
                     break
 
-                task_t0 = time.perf_counter()
                 emp_type = task["emp_type"]
                 jd_text = task["jd_text"]
-                resume_path = task["resume_path"]
-                should_tailor = task["should_tailor"]
-                convert_pdf = task["convert_pdf"]
-                custom_note = task["custom_note"]
                 sender_email = task["sender_email"]
                 sender_password = task["sender_password"]
-                signature_block = task["signature_block"]
 
                 self._log("-" * 78)
                 self._log(
                     f"▶ [{idx}/{total_tasks}] Processing [{emp_type}] (From: {sender_email or 'Not Set'})..."
                 )
+                loggers[idx - 1].go_live()
 
                 try:
-                    # Step 1: Fast Resume Read & Regex Email Scan
-                    self._set_step_status(
-                        f"[{idx}/{total_tasks}] {emp_type}: Step 1/4 — Reading resume & extracting email"
-                    )
-                    plain_res, _ = get_cached_resume_data(resume_path)
-                    true_yrs = detect_resume_true_years(plain_res)
-                    regex_emails = extract_emails_regex(jd_text, sender_email=sender_email)
-                    self._log(
-                        f"  • [{time.perf_counter() - task_t0:.1f}s] Step 1/4: Resume loaded "
-                        f"(Locked Experience: {true_yrs or 'preserved'} yrs). "
-                        f"Regex email(s): {', '.join(regex_emails) if regex_emails else 'will extract via AI'}"
-                    )
+                    prep = futures[idx - 1].result()
+                    task_t0 = prep["task_t0"]
+                    regex_emails = prep["regex_emails"]
+                    ai_out = prep["ai_out"]
+                    attachment_to_send = prep["attachment_to_send"]
+                    applied_edits = prep["applied_edits"]
 
                     if self._cancel_requested:
                         break
-
-                    # Step 2: Universal Single-Shot AI Call with Auto-Failover
-                    self._set_step_status(
-                        f"[{idx}/{total_tasks}] {emp_type}: Step 2/4 — Calling {active_prov} ({active_mod})"
-                    )
-                    self._log(
-                        f"  • [{time.perf_counter() - task_t0:.1f}s] Step 2/4: Calling {active_prov} ({active_mod})..."
-                    )
-                    ai_out = process_jd_single_shot_ai(
-                        config=self.config,
-                        employment_type=emp_type,
-                        jd_text=jd_text,
-                        resume_path=resume_path,
-                        should_tailor=should_tailor,
-                        custom_note=custom_note,
-                        signature_block=signature_block,
-                        log_fn=self._log,
-                    )
-                    self._log(
-                        f"  • [{time.perf_counter() - task_t0:.1f}s] Step 2/4: "
-                        f"[{ai_out['provider_used']} -> {ai_out['model_used']}] generated email & skill plan!"
-                    )
-
-                    if self._cancel_requested:
-                        break
-
-                    # Step 3: Apply 80%+ JD Skill Additions & Updates + Optional PDF Export
-                    attachment_to_send = resume_path
-                    applied_edits = []
-                    if (should_tailor or custom_note) and ai_out.get("edits"):
-                        self._set_step_status(
-                            f"[{idx}/{total_tasks}] {emp_type}: Step 3/4 — Applying format-locked skill additions & updates"
-                        )
-                        attachment_to_send, applied_edits = apply_surgical_edits_to_resume_copy(
-                            source_resume_path=resume_path,
-                            employment_type=emp_type,
-                            edits=ai_out["edits"],
-                        )
-                        if applied_edits:
-                            added_cnt = sum(
-                                1 for e in applied_edits if "ADDED" in e.get("action", "")
-                            )
-                            upd_cnt = len(applied_edits) - added_cnt
-                            self._log(
-                                f"  • [{time.perf_counter() - task_t0:.1f}s] Step 3/4: Applied {len(applied_edits)} skill/point change(s) "
-                                f"({added_cnt} new bullet(s) added, {upd_cnt} skill/point line(s) updated — Experience & Format Locked):"
-                            )
-                            for e_idx, edit in enumerate(applied_edits, 1):
-                                tag = edit.get("action", "EDIT")
-                                self._log(
-                                    f"      [{e_idx}] [{tag}] '{edit['original_text']}'\n"
-                                    f"          -> '{edit['replacement_text']}'"
-                                )
-
-                    if convert_pdf and attachment_to_send.lower().endswith(".docx"):
-                        self._set_step_status(
-                            f"[{idx}/{total_tasks}] {emp_type}: Step 3/4 — Converting .docx to .pdf"
-                        )
-                        attachment_to_send = convert_docx_to_pdf_fast(attachment_to_send)
 
                     recipient_email = (
                         regex_emails[0]
@@ -4673,11 +5728,12 @@ class MedhAIApp:
                             },
                             self.config,
                         )
+                        counts["preview"] += 1
                         self.root.after(0, self._refresh_history_table)
                     else:
                         if not sender_email or not sender_password:
                             raise ValueError(
-                                f"Sender Email or App Password for [{emp_type}] is missing in Tab 2."
+                                f"Sender Email or App Password for [{emp_type}] is missing under AI & Settings."
                             )
                         self._set_step_status(
                             f"[{idx}/{total_tasks}] {emp_type}: Step 4/4 — Sending email to {recipient_email}"
@@ -4695,7 +5751,10 @@ class MedhAIApp:
                             log_fn=self._log,
                             fallback_passwords=all_pws,
                             on_password_healed=self._heal_password_for_email,
+                            allow_insecure_tls=allow_insecure_tls,
+                            smtp_pool=smtp_pool,
                         )
+                        counts["sent"] += 1
                         send_dt = time.perf_counter() - send_t0
                         total_task_dt = time.perf_counter() - task_t0
                         self._log(
@@ -4723,35 +5782,47 @@ class MedhAIApp:
                             self._set_step_status(
                                 f"Waiting {delay_sec:.0f}s before next JD..."
                             )
-                            time.sleep(delay_sec)
+                            wait_until = time.perf_counter() + delay_sec
+                            while time.perf_counter() < wait_until and not self._cancel_requested:
+                                time.sleep(0.1)
 
+                except _TaskCancelled:
+                    break
                 except Exception as task_exc:
+                    counts["failed"] += 1
                     self._log(f"  ❌ Error on [{emp_type}]: {task_exc}")
                     continue
 
             total_dt = time.perf_counter() - batch_start
-            self._log(f"🏁 Finished all {total_tasks} task(s) in {total_dt:.1f}s total.")
+            summary = f"{counts['sent']} sent · {counts['preview']} previewed · {counts['failed']} failed"
+            if self._cancel_requested:
+                self._log(f"🛑 Stopped after {total_dt:.1f}s ({summary}).")
+                final_status = f"Stopped — {summary}"
+            else:
+                self._log(f"🏁 Finished {total_tasks} task(s) in {total_dt:.1f}s ({summary}).")
+                final_status = f"Done in {total_dt:.1f}s — {summary}"
             self.root.after(
                 0,
                 lambda: (
-                    self.big_timer_var.set(f"⏱ {total_dt:04.1f}s"),
-                    self.status_label_var.set(
-                        f"✅ Completed {total_tasks} application(s) in {total_dt:.1f}s"
-                    ),
+                    self.big_timer_var.set(f"{total_dt:04.1f}s"),
+                    self.status_label_var.set(final_status),
                 ),
             )
 
         except Exception as exc:
             self._log(f"❌ Error: {exc}")
             self.root.after(
-                0, lambda: self.status_label_var.set("❌ Error — check log below")
+                0, lambda: self.status_label_var.set("Error — see the log below")
             )
         finally:
+            prep_pool.shutdown(wait=False, cancel_futures=True)
+            smtp_pool.close_all()
             self._is_running = False
             self.root.after(0, self._reset_action_buttons)
 
     def _reset_action_buttons(self) -> None:
         self.progress_bar.stop()
+        self.progress_bar.configure(mode="determinate", value=0)
         self.submit_btn.configure(state=tk.NORMAL)
         self.cancel_btn.configure(state=tk.DISABLED)
 
@@ -4765,7 +5836,23 @@ class MedhAIApp:
             )
             return
 
-        selected_rows = [self._history_rows_cache[int(iid)] for iid in selected_ids]
+        chosen_rows = [self._history_rows_cache[int(iid)] for iid in selected_ids]
+        # Dry-run rows were never actually emailed, so there is nothing to follow up on.
+        selected_rows = [
+            r for r in chosen_rows if "DRY RUN" not in (r.get("emp_type") or "").upper()
+        ]
+        skipped_dry = len(chosen_rows) - len(selected_rows)
+        if not selected_rows:
+            messagebox.showwarning(
+                "Only previews selected",
+                "The selected row(s) are dry-run previews that were never sent, so there is nothing to follow up on.",
+            )
+            return
+        confirm_msg = f"Send {len(selected_rows)} follow-up email(s) now?"
+        if skipped_dry:
+            confirm_msg += f"\n\n{skipped_dry} dry-run preview row(s) will be skipped."
+        if not messagebox.askyesno("Send follow-ups", confirm_msg):
+            return
         template = self.config.get("followup_template", DEFAULT_FOLLOWUP_TEMPLATE)
         override_choice = self.fu_sender_choice_var.get().strip()
         all_pws = self._get_all_configured_passwords()
@@ -4774,6 +5861,7 @@ class MedhAIApp:
 
         def _run_followups():
             sent_count = 0
+            smtp_pool = SmtpConnectionPool()
             try:
                 for row in selected_rows:
                     row_sender = (row.get("sender_email") or "").strip()
@@ -4795,7 +5883,7 @@ class MedhAIApp:
                     if not sender_email or not sender_pass:
                         self._log(
                             f"❌ Cannot follow up to {recipient_email}: please enter a sender email and "
-                            "App Password in Tab 2 (Settings) and click Save."
+                            "App Password under AI & Settings and click Save."
                         )
                         continue
 
@@ -4828,6 +5916,8 @@ class MedhAIApp:
                         log_fn=self._log,
                         fallback_passwords=all_pws,
                         on_password_healed=self._heal_password_for_email,
+                        allow_insecure_tls=bool(self.config.get("allow_insecure_smtp_tls")),
+                        smtp_pool=smtp_pool,
                     )
                     sent_count += 1
                     self._log(
@@ -4843,12 +5933,18 @@ class MedhAIApp:
             except Exception as exc:
                 self._log(f"❌ Follow-Up Error: {exc}")
             finally:
+                smtp_pool.close_all()
                 self.root.after(0, lambda: self.followup_btn.configure(state=tk.NORMAL))
 
         threading.Thread(target=_run_followups, daemon=True).start()
 
 
-if __name__ == "__main__":
+def main() -> None:
+    _enable_windows_dpi_awareness()
     root_window = tk.Tk()
-    app = MedhAIApp(root_window)
+    MedhAIApp(root_window)
     root_window.mainloop()
+
+
+if __name__ == "__main__":
+    main()

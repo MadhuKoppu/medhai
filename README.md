@@ -31,11 +31,13 @@ It uses your chosen AI provider to analyze job descriptions and resumes, propose
 
 ## 🖥️ Inside MedhAI
 
-| Workspace | What you can do |
+MedhAI uses a modern dark interface with sidebar navigation (switch pages with **Ctrl+1 / Ctrl+2 / Ctrl+3**).
+
+| Page | What you can do |
 |---|---|
-| **1. Submit JDs & Live Timer** | Paste one or multiple job descriptions, process application drafts, monitor progress, and optionally send emails |
-| **2. AI Providers, Accounts & Prompts** | Select AI providers/models, configure API keys and SMTP accounts, choose resumes, and customize instructions |
-| **3. Sent History & Follow-Ups** | Review locally saved applications, revisit job descriptions, and send follow-up messages in existing email threads |
+| **Applications** | Paste one or multiple job descriptions, pick the AI provider/model, generate application drafts, watch the live log, and optionally send emails (**Ctrl+Enter**) |
+| **AI & Settings** | Select AI providers/models, configure API keys and SMTP accounts, edit signatures, and customize AI instructions (**Ctrl+S** saves) |
+| **History & Follow-ups** | Search locally saved applications, revisit job descriptions, and send follow-up messages in existing email threads |
 
 **Screenshot placeholder:** Add your own screenshot at `assets/app-screenshot.png`, then uncomment the following line:
 
@@ -107,29 +109,29 @@ python medhai.py
 
 ### 3. Configure your workflow
 
-1. Open **AI Providers & Models, Email Accounts & Prompt Rules**.
+1. Open **AI & Settings** in the sidebar.
 2. Select an AI provider and model, then enter your API key (or configure local Ollama).
 3. Configure the appropriate C2C or W2 sender account if you want to send email.
 4. Select your resume. Use **`.docx`** when enabling format-preserving tailoring; PDF resumes can be read but not surgically edited.
-5. Start with **Dry Run** and **Review Before Send** enabled.
-6. Paste a job description into the first tab, generate output, and inspect the result.
+5. Start with **Preview only (dry run)** and **Review before sending** enabled on the Applications page.
+6. Paste a job description on the **Applications** page, click **Generate preview**, and inspect the result.
 7. Only enable real sending after confirming the recipient, message, and attachment.
 
-### Tab 2 setup, step by step
+### AI & Settings setup, step by step
 
-Tab 2 contains the AI provider, email, sender-account, signature, and prompt settings. You can use the app to draft content without configuring email; set up SMTP only if you intend to send messages.
+The **AI & Settings** page contains the AI provider, email, sender-account, signature, and prompt settings. You can use the app to draft content without configuring email; set up SMTP only if you intend to send messages.
 
 #### Choose an AI provider and add its API key
 
-1. In Tab 2, select a provider under **AI Provider**.
+1. On **AI & Settings**, select a provider in the **AI provider** card.
 2. Create an API key in that provider's official account dashboard. For example:
    - Google Gemini: [Google AI Studio API keys](https://aistudio.google.com/apikey)
    - OpenAI: [OpenAI API keys](https://platform.openai.com/api-keys)
    - Anthropic: [Anthropic Console](https://console.anthropic.com/)
    - For other hosted providers, use the provider's official developer console.
-3. Paste the key into **API Key (for Selected Provider)** and choose a model available to your account. MedhAI keeps a separate key and model selection for each provider.
+3. Paste the key into **API key** and choose a model available to your account. MedhAI keeps a separate key and model selection for each provider.
 4. If using **Custom OpenAI-Compatible API**, also enter the provider's chat-completions endpoint in **Custom API URL**.
-5. Click **Test AI** to check the selected provider/model and credentials. Click **Save All Settings** to save your changes.
+5. Click **Test connection** to check the selected provider/model and credentials. Click **Save settings** (or press Ctrl+S) to save your changes.
 
 API access may require billing or have usage limits. Keep keys private. Prompts, resume content, and job descriptions may be sent to the selected hosted provider. For local Ollama, install Ollama, start its local service, and download a model in PowerShell, for example:
 
@@ -141,25 +143,26 @@ Then select **Ollama (Local Free Offline AI)** and a model that is installed loc
 
 #### Set up Gmail sending with an App Password
 
-MedhAI's **🔑 Set & Test** action is specifically for Gmail. It checks a 16-character Google App Password against Gmail on ports 465 and 587, then saves it if either connection succeeds.
+MedhAI's **Set & test** action checks an App Password on ports 465 and 587 (against `smtp.gmail.com` for Gmail addresses, or your configured SMTP host otherwise), then saves it if either connection succeeds. Gmail App Passwords must be exactly 16 characters.
 
 1. Sign in to the Google Account you want MedhAI to send from.
 2. Enable **2-Step Verification** in Google Account security settings.
 3. Open Google's [App passwords page](https://myaccount.google.com/apppasswords). If the option is unavailable, check your account's security restrictions or ask your Google Workspace administrator; some account types or policies do not permit app passwords.
 4. Create an app password for MedhAI and copy the generated 16-character value. Do **not** use your normal Google password.
-5. In Tab 2, enter that Gmail address in **C2C Sender Email** or **W2/FT Sender Email**, then click the corresponding **🔑 Set & Test** button.
-6. Paste the generated app password in the test window and click **Run Test & Save**. A successful test saves the password to MedhAI's local configuration. You can also use **🗑 Clear** to remove a value.
+5. In the **Sender accounts** card, enter that Gmail address under **Contract (C2C)** or **Full-time / W2**, then click the corresponding **Set & test** button.
+6. Paste the generated app password in the dialog and click **Test & save**. A successful test saves the password to MedhAI's local configuration. You can also use **Clear** to remove a value.
 
-Use the C2C fields for contract applications and the W2/FT fields for full-time applications. Configure only the account(s) you intend to use. The optional **Extra Email** and **Pass** fields can add another sender account with **+ Add**. **Test Login (465 & 587)** checks configured sender logins; **📨 Send Test Email** sends a real test message to each configured sender's own address.
+Use the C2C fields for contract applications and the W2/FT fields for full-time applications. Configure only the account(s) you intend to use. The optional **Additional accounts** fields add another sender account with **Add account**. **Test login (465 & 587)** checks configured sender logins; **Send test email to myself** sends a real test message to each configured sender's own address.
 
-#### Configure email and the rest of Tab 2
+#### Configure email and the rest of AI & Settings
 
-- **Email Provider Preset / SMTP Host / Port:** Choose Gmail, Outlook/Office 365, Yahoo, iCloud, or Zoho, or enter your provider's SMTP host and port under **Custom SMTP Server**. Your email provider or administrator can confirm the correct server settings and whether SMTP access is allowed. The app-password test popup is Gmail-only; use **Test Login (465 & 587)** for a connection check with the configured SMTP host.
-- **Delay(s):** Sets the pause between messages in a batch. Keep a reasonable delay and follow your email provider's sending limits.
+- **Provider preset / SMTP host / Port:** Choose Gmail, Outlook/Office 365, Yahoo, iCloud, or Zoho, or enter your provider's SMTP host and port under **Custom SMTP Server**. Your email provider or administrator can confirm the correct server settings and whether SMTP access is allowed.
+- **Allow unverified TLS:** Off by default. TLS certificates are always verified; enable this only if antivirus or a corporate proxy intercepts TLS and verified connections fail, because an unverified connection can expose your password.
+- **Delay between emails:** Sets the pause between messages in a batch. Keep a reasonable delay and follow your email provider's sending limits.
 - **C2C / W2/FT signatures:** Edit the signature blocks appended to emails in each workflow. Replace placeholder name, email, and phone details before sending.
 - **Email Writer and Resume Tailoring instructions:** Adjust the AI prompt text if needed. These are instructions to the model, not factual validation; review generated emails and resume edits.
-- **Save All Settings:** Saves the settings to `~/.medhai_config.json`. The app also persists some provider selections as you change them. Credentials in this file are stored in plaintext; see [Privacy and security](#-privacy-and-security).
-- **Show App Passwords:** Keep secrets hidden when others can see your screen, and avoid screenshots or screen sharing while credentials are visible.
+- **Save settings:** Saves the settings to `~/.medhai_config.json`. The app also persists some provider selections as you change them. Credentials in this file are stored in plaintext; see [Privacy and security](#-privacy-and-security).
+- **Show API keys & passwords:** Secrets are hidden by default. Keep them hidden when others can see your screen, and avoid screenshots or screen sharing while credentials are visible.
 
 For a safe first run, configure an AI provider, select a resume and generate a draft without sending email. Then configure email only if needed, test the login, and carefully review each message and attachment before enabling live sending.
 
