@@ -18,6 +18,7 @@ from medhai_app.history import (
     append_sent_history,
     find_previous_submission,
 )
+from medhai_app.linkedin import analyze_text, generate_linkedin_messages
 from medhai_app.providers import AI_PROVIDERS
 from medhai_app.resume import (
     apply_surgical_edits_to_resume_copy,
@@ -128,6 +129,18 @@ class WorkspaceMixin:
         jd_head = ttk.Frame(body)
         jd_head.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(S(6), S(4)))
         ttk.Label(jd_head, text="Job description(s)", style="Field.TLabel").pack(side=tk.LEFT)
+        linked_in_btn = ttk.Button(
+            jd_head,
+            text="LinkedIn…",
+            style="SmallAccent.TButton",
+            command=lambda: self._linkedin_from_jd_box(
+                jd_box.text, resume_var.get(), prefix,
+                engagement="C2C (Corp-to-Corp) contract" if prefix == "c2c" else "Full-time / W2",
+            ),
+        )
+        linked_in_btn.pack(side=tk.RIGHT, padx=(S(8), 0))
+        Tooltip(linked_in_btn, "Write a LinkedIn comment, DM or connection note for this JD or LinkedIn post.\n"
+                               "Uses the selected text, or every JD in this box.")
         ttk.Label(jd_head, text="Separate multiple JDs with a line of ===", style="FieldHint.TLabel").pack(
             side=tk.RIGHT
         )
@@ -594,6 +607,7 @@ class WorkspaceMixin:
                             else ""
                         ),
                         "custom_note": self.c2c_note_var.get().strip(),
+                        "sig_prefix": "c2c",
                         "sender_email": c2c_sender_email,
                         "sender_password": c2c_sender_pass,
                     }
@@ -616,6 +630,7 @@ class WorkspaceMixin:
                             else ""
                         ),
                         "custom_note": self.w2_note_var.get().strip(),
+                        "sig_prefix": "w2",
                         "sender_email": w2_sender_email,
                         "sender_password": w2_sender_pass,
                     }
@@ -656,11 +671,27 @@ class WorkspaceMixin:
         tlog.log(
             f"  • [{time.perf_counter() - task_t0:.1f}s] Step 1/4: Resume loaded "
             f"(Locked Experience: {true_yrs or 'preserved'} yrs). "
-            f"Regex email(s): {', '.join(regex_emails) if regex_emails else 'will extract via AI'}"
+            f"Email(s) in text: {', '.join(regex_emails) if regex_emails else 'none'}"
         )
 
         if self._cancel_requested:
             raise _TaskCancelled()
+
+        if not regex_emails:
+            # No address in the text (a LinkedIn post, or a JD without a contact). Never let the AI
+            # guess one: write the LinkedIn messages that fit instead.
+            info = analyze_text(jd_text, sender_email=sender_email)
+            tlog.status(f"[{idx}/{total_tasks}] {emp_type}: No email — writing LinkedIn messages")
+            tlog.log(
+                f"  • [{time.perf_counter() - task_t0:.1f}s] No email address in the text "
+                f"({info['kind_label']}). Writing LinkedIn messages instead of an email..."
+            )
+            li = generate_linkedin_messages(
+                self.config, jd_text, plain_res, info["suggested"], extra_note=custom_note,
+                signature=self.config.get(f"{task['sig_prefix']}_signature", ""),
+                engagement=emp_type.split(" #")[0], log_fn=tlog.log,
+            )
+            return {"task_t0": task_t0, "linkedin": li}
 
         # Step 2: Universal Single-Shot AI Call with Auto-Failover
         tlog.status(
@@ -738,7 +769,9 @@ class WorkspaceMixin:
         active_mod = self.config.get("provider_models", {}).get(active_prov, "")
         all_pws = self._get_all_configured_passwords()
         allow_insecure_tls = bool(self.config.get("allow_insecure_smtp_tls"))
-        counts = {"sent": 0, "preview": 0, "failed": 0}
+        counts = {"sent": 0, "preview": 0, "failed": 0, "linkedin": 0}
+        linkedin_items: list[dict] = []
+        linkedin_ctx: dict = {}
         smtp_pool = SmtpConnectionPool()
         # Upcoming JDs are prepared (AI + resume edits) in the background while the current one
         # is reviewed / sent / waits out the batch delay. Emails still go out one at a time, in order.
@@ -775,6 +808,21 @@ class WorkspaceMixin:
                 try:
                     prep = futures[idx - 1].result()
                     task_t0 = prep["task_t0"]
+                    if prep.get("linkedin"):
+                        li = prep["linkedin"]
+                        if li.get("assessment"):
+                            self._log(f"  🧭 Fit check: {li['assessment']}")
+                        for kind, text in li["messages"].items():
+                            self._log(f"  💬 LinkedIn {kind.replace('_', ' ')} ({len(text)} chars):\n{text}\n")
+                        self._log(
+                            f"  ✅ [{time.perf_counter() - task_t0:.1f}s] Nothing emailed: no address in the text. "
+                            "LinkedIn messages are ready to copy (opening the LinkedIn writer at the end)."
+                        )
+                        linkedin_items.append({"text": jd_text, "result": li})
+                        linkedin_ctx.setdefault("resume", task["resume_path"])
+                        linkedin_ctx.setdefault("sig_prefix", task["sig_prefix"])
+                        counts["linkedin"] += 1
+                        continue
                     regex_emails = prep["regex_emails"]
                     ai_out = prep["ai_out"]
                     attachment_to_send = prep["attachment_to_send"]
@@ -783,11 +831,8 @@ class WorkspaceMixin:
                     if self._cancel_requested:
                         break
 
-                    recipient_email = (
-                        regex_emails[0]
-                        if regex_emails
-                        else ai_out.get("recipient_email", "")
-                    )
+                    # Only an address that is literally in the pasted text: never one the AI produced.
+                    recipient_email = regex_emails[0] if regex_emails else ""
                     if not recipient_email or "@" not in recipient_email:
                         self._log(
                             f"  ❌ ERROR: No valid recruiter email found in [{emp_type}] JD."
@@ -930,6 +975,10 @@ class WorkspaceMixin:
 
             total_dt = time.perf_counter() - batch_start
             summary = f"{counts['sent']} sent · {counts['preview']} previewed · {counts['failed']} failed"
+            if counts["linkedin"]:
+                summary += f" · {counts['linkedin']} LinkedIn-only (no email)"
+                self.root.after(0, lambda: self._open_linkedin_writer(
+                    linkedin_items, linkedin_ctx.get("resume", ""), sig_prefix=linkedin_ctx.get("sig_prefix", "")))
             if self._cancel_requested:
                 self._log(f"🛑 Stopped after {total_dt:.1f}s ({summary}).")
                 final_status = f"Stopped — {summary}"

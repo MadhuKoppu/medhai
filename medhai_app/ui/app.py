@@ -20,11 +20,12 @@ from medhai_app.ui.theme import (
 
 from .discovery import DiscoveryMixin
 from .history import HistoryMixin
+from .linkedin_writer import LinkedInMixin
 from .settings import SettingsMixin
 from .workspace import WorkspaceMixin
 
 
-class MedhAIApp(WorkspaceMixin, SettingsMixin, HistoryMixin, DiscoveryMixin):
+class MedhAIApp(WorkspaceMixin, SettingsMixin, HistoryMixin, DiscoveryMixin, LinkedInMixin):
     """MedhAI desktop interface for multi-provider AI career workflows."""
 
     def __init__(self, root: tk.Tk):

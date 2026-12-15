@@ -37,7 +37,8 @@ _RESUME_CACHE: dict[tuple[str, float], tuple[str, str]] = {}
 
 # ================= Hard Guardrails: Never Alter Years of Experience or Job Roles =================
 
-_YEARS_PATTERN = re.compile(r"\b(\d{1,2})\s*(\+?)\s*(years?|yrs?)\b", re.IGNORECASE)
+# "9+ years", "4.5 years", "10 yrs" (a decimal is read whole: "4.5" is not "5").
+_YEARS_PATTERN = re.compile(r"(?<![\d.])(\d{1,2}(?:\.\d{1,2})?)\s*(\+?)\s*(years?|yrs?)\b", re.IGNORECASE)
 
 _PROTECTED_ROLE_HEADER_PATTERNS = [
     re.compile(
@@ -92,10 +93,10 @@ def enforce_years_of_experience_lock(
         return _YEARS_PATTERN.sub(_restore_orig, candidate_text)
 
     if true_resume_years:
-        true_digits = int(re.sub(r"\D", "", true_resume_years) or "0")
+        true_digits = float(re.sub(r"[^\d.]", "", true_resume_years) or "0")
 
         def _cap_to_true(m):
-            found_digits = int(m.group(1))
+            found_digits = float(m.group(1))
             if found_digits > true_digits and true_digits > 0:
                 return f"{true_resume_years} {m.group(3)}"
             return m.group(0)

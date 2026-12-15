@@ -620,6 +620,11 @@ class DiscoveryMixin:
         Tooltip(self.disc_open_btn, "Open the posting in your browser (or double-click the row).")
         ttk.Button(btn_bar, text="Copy JD", style="SmallGhost.TButton", width=-4, command=self._disc_copy_jd).pack(
             side=tk.LEFT, padx=(S(6), 0))
+        li_btn = ttk.Button(btn_bar, text="LinkedIn…", style="SmallGhost.TButton", width=-4,
+                            command=self._disc_linkedin_selected)
+        li_btn.pack(side=tk.LEFT, padx=(S(6), 0))
+        Tooltip(li_btn, "Write a LinkedIn connection note or DM for the selected job(s): for jobs with no\n"
+                        "recruiter email, message the recruiter or hiring manager on LinkedIn instead.")
         self.disc_dismiss_btn = ttk.Button(btn_bar, text="Dismiss", style="SmallGhost.TButton", width=-4,
                                            command=self._disc_toggle_dismiss)
         self.disc_dismiss_btn.pack(side=tk.LEFT, padx=(S(6), 0))
@@ -1024,8 +1029,8 @@ class DiscoveryMixin:
         col, desc = self._disc_sort
         epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
         keyf = {
-            # Default order: keyword in the title, then resume match, then newest.
-            "best": lambda j: (j.title_hit, j.match if j.match is not None else -1, j.posted or epoch),
+            # Default order: relevance (keyword in title / through the JD, resume match, full JD, fresh, email).
+            "best": lambda j: (j.relevance, j.title_hit, j.match if j.match is not None else -1, j.posted or epoch),
             "flag": lambda j: (j.is_new, not j.applied),
             "match": lambda j: (j.match if j.match is not None else -1, j.posted or epoch),
             "title": lambda j: j.title.lower(),
@@ -1097,7 +1102,7 @@ class DiscoveryMixin:
             flag = "✓" if j.applied else ("●" if j.is_new else "")
             state = "dismissed" if j.dismissed else ("applied" if j.applied else ("new" if j.is_new else "seen"))
             tree.insert("", tk.END, iid=iid, tags=("odd" if n % 2 else "even", state), values=(
-                flag, f"{j.match}%" if j.match is not None else "—", j.title, j.company, j.location,
+                flag, f"{j.match}%" if j.match is not None else ("snippet" if j.is_snippet else "—"), j.title, j.company, j.location,
                 j.job_type or "—", _visa_short(j, my_status), j.clearance or "—", j.posted_label(), j.source, j.contact or "—",
             ))
             if j.uid in selected_uids:
@@ -1159,7 +1164,12 @@ class DiscoveryMixin:
         for note in job.eligibility_notes:
             meta += f"\n   “{note}”"
         self.disc_meta_var.set(meta)
-        if job.match is None:
+        if job.match is None and job.is_snippet and job.description:
+            self.disc_skills_var.set(
+                "This source only gives a short preview of the JD, so the skill match, visa and pay checks "
+                "can't be trusted. Open the posting to read the full description."
+            )
+        elif job.match is None:
             if not self._disc_resume_text():
                 self.disc_skills_var.set("Select a resume on the Applications page to see how well each job matches.")
             else:
@@ -1268,6 +1278,19 @@ class DiscoveryMixin:
             desc = desc[:MAX_JD_CHARS].rsplit("\n", 1)[0] + "\n[…description shortened…]"
         return "\n".join(lines) + ("\n\n" + desc if desc else "")
 
+    def _disc_linkedin_selected(self) -> None:
+        jobs = self._disc_selected_jobs()[:10]
+        if not jobs:
+            messagebox.showinfo("Job Discovery", "Select one or more jobs first.")
+            return
+        contract = jobs[0].job_type.startswith("Contract")
+        prefix = "c2c" if contract else "w2"
+        self._open_linkedin_writer(
+            [{"text": self._disc_jd_text(j), "result": None} for j in jobs],
+            self.config.get(f"{prefix}_resume_path", ""), sig_prefix=prefix, auto_write=True,
+            engagement="C2C (Corp-to-Corp) contract" if contract else "Full-time / W2",
+        )
+
     def _disc_send_selected(self, target: str) -> None:
         jobs = self._disc_selected_jobs()
         if not jobs:
@@ -1364,16 +1387,22 @@ class DiscoveryMixin:
             if r.error:
                 lines.append(f"✗  {r.label}\n     {r.error}")
             else:
-                lines.append(f"✓  {r.label}: {r.fetched} postings in {r.seconds:.1f}s")
+                lines.append(f"✓  {r.label}: {r.kept} kept of {r.fetched} postings in {r.seconds:.1f}s")
         if grouped:
             ok = [r for r in grouped if not r.error]
             lines.append(f"✓  {DIRECTORY_GROUP}: {len(ok)} of {len(grouped)} employers searched, "
-                         f"{sum(r.fetched for r in ok):,} postings")
+                         f"{sum(r.kept for r in ok):,} kept of {sum(r.fetched for r in ok):,} postings")
             for r in sorted((r for r in grouped if r.error), key=lambda r: r.label.lower()):
                 lines.append(f"     ✗ {r.label}: {r.error}")
             top = sorted(ok, key=lambda r: -r.fetched)[:8]
             if top and top[0].fetched:
                 lines.append("     Most postings: " + ", ".join(f"{r.label} {r.fetched}" for r in top if r.fetched))
+        useless = [r.label for r in others if not r.error and r.fetched >= 20 and r.kept == 0]
+        if useless:
+            lines.append(
+                "\nNothing kept from: " + ", ".join(useless) + ".\nThese sources don't carry jobs for this search: "
+                "untick them on the left to search faster."
+            )
         lines.append(
             "\n'Postings' means listings fetched that looked relevant; your filters then decide what is shown.\n"
             "Job boards ask for attribution: every job keeps its source and a link to the original posting."

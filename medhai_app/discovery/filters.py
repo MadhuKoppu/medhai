@@ -79,6 +79,23 @@ def term_in_text(term: str, text: str) -> bool:
     return bool(words) and all(f" {w} " in hay for w in words)
 
 
+def term_count(term: str, text: str) -> int:
+    """How many times `term` appears as a phrase (1 when only its words appear, scattered)."""
+    words = _words(term)
+    if not words:
+        return 0
+    hay = f" {' '.join(_words(text))} "
+    n = hay.count(f" {' '.join(words)} ")
+    if n == 0 and all(f" {w} " in hay for w in words):
+        n = 1
+    return n
+
+
+# A keyword that is not in the title must be a real part of the JD, not one passing mention
+# ("Kotlin/Java a plus" in an Android role, "Java" in an avionics test list).
+MIN_BODY_MENTIONS = 2
+
+
 # ---------- Location ----------
 
 _US_STATES = (
@@ -122,10 +139,20 @@ _FOREIGN = re.compile(
 )
 
 
+# The country or a full state name: stronger evidence than a city ("San Jose" is also in Costa Rica).
+_US_DEFINITE = re.compile(
+    r"\b(united states|usa|u\.s\.a?\.?|us|" + "|".join(_US_STATES) + r")\b", re.IGNORECASE
+)
+
+
 def _in_us(loc: str) -> bool:
+    # "Costa Rica, San Jose": a foreign country wins over a US-sounding city, unless the US or a
+    # state is named too ("Dublin, Ohio", "Albuquerque, New Mexico", "Remote - US or Canada").
+    if _FOREIGN.search(loc) and not _US_DEFINITE.search(loc):
+        return False
     if _US_STRONG.search(loc):
         return True
-    return bool(_US_CODE_RE.search(loc)) and not _FOREIGN.search(loc)
+    return bool(_US_CODE_RE.search(loc))
 _US_ALIASES = {"us", "usa", "u.s.", "u.s.a.", "united states", "united states of america", "america",
                "north america", "americas"}
 _UK_ALIASES = {"uk", "u.k.", "united kingdom", "england", "britain", "great britain"}
@@ -310,17 +337,36 @@ class SearchQuery:
     def title_match(self, job: Job) -> bool:
         return not self.keywords or any(term_in_text(t, job.title) for t in self.keywords)
 
+    def keyword_hits(self, job: Job) -> int:
+        """Most mentions of any one keyword (or its skill) in the JD."""
+        body = job.description or ""
+        terms = list(dict.fromkeys([*self.keywords, *self._body_terms()]))
+        return max((term_count(t, body) for t in terms), default=0) if body else 0
+
     def keyword_match(self, job: Job) -> bool:
+        return self.keyword_reject(job) is None
+
+    def keyword_reject(self, job: Job) -> str | None:
+        """None when the job matches the keywords; else 'keywords' or 'keyword_weak'."""
+        if not job.title:
+            return "keywords"
         if self.title_match(job):
-            return True
+            return None
         body = job.description or ""
         if not body:
-            return False
+            return "keywords"
         # A skill mentioned only in the description counts for technical roles; with
         # "search description" on, any role counts.
         if not self.search_description and not _TECH_TITLE_RE.search(job.title or ""):
-            return False
-        return any(term_in_text(t, body) for t in self._body_terms())
+            return "keywords"
+        terms = self._body_terms()
+        if not any(term_in_text(t, body) for t in terms):
+            return "keywords"
+        # Snippets are too short to count mentions: one is enough there.
+        need = 1 if job.is_snippet else MIN_BODY_MENTIONS
+        if max(term_count(t, body) for t in terms) < need:
+            return "keyword_weak"
+        return None
 
     def too_old(self, job: Job) -> bool:
         if not self.max_age_days:
@@ -367,8 +413,10 @@ class SearchQuery:
 
     def basic_reject_reason(self, job: Job, *, check_keywords: bool = True) -> str | None:
         """The cheap checks (title, date, place, type, email), run before the JD is analysed."""
-        if check_keywords and (not job.title or not self.keyword_match(job)):
-            return "keywords"
+        if check_keywords:
+            kw = self.keyword_reject(job)
+            if kw:
+                return kw
         if self.exclude_match(job):
             return "exclude"
         if self.too_old(job):
@@ -474,6 +522,7 @@ class SearchQuery:
 # Order matters: it is the order the filters run in, shown as a funnel when nothing matches.
 REJECT_LABELS = {
     "keywords": "didn't match your keywords",
+    "keyword_weak": "mentioned your keyword only once in passing (not in the title)",
     "exclude": "matched an Exclude word",
     "age": "were older than 'Posted within'",
     "undated": "had no posted date (so they could be old)",

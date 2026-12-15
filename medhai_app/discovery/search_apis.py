@@ -198,19 +198,30 @@ def jooble(query: SearchQuery, api_key: str, country: str = "us", cancel: thread
     return list(jobs.values())
 
 
+# Each page is 10 jobs and one search from the monthly quota (free plan: 250 a month).
+SERPAPI_PAGES = 3
+
+
 def serpapi_google_jobs(query: SearchQuery, api_key: str, country: str = "us",
                         cancel: threading.Event | None = None) -> list[Job]:
     """Google Jobs via SerpApi: LinkedIn, Indeed, ZipRecruiter, Dice and company sites in one search."""
     jobs: dict[str, Job] = {}
     loc = _first_location(query)
+    # Ask Google for the 'Posted within' window up front; without it most of the 30 results are
+    # older postings that the age filter then throws away.
+    chips = None
+    if query.max_age_days:
+        label = next((lab for days, lab in _JSEARCH_DATE if query.max_age_days <= days), None)
+        chips = f"date_posted:{label}" if label else None
     for term in _terms(query)[:3]:  # each page is one search from the monthly quota
         q = term + (" remote" if query.remote_only and "remote" not in term.lower() else "")
         if query.job_type == JOB_TYPE_CONTRACT:
             q += " contract"
         token = None
-        for _page in range(2):
+        for _page in range(SERPAPI_PAGES):
             params = {"engine": "google_jobs", "q": q, "location": loc or _COUNTRY_NAMES.get((country or "us").lower()),
-                      "gl": (country or "us").lower(), "hl": "en", "api_key": api_key, "next_page_token": token}
+                      "gl": (country or "us").lower(), "hl": "en", "api_key": api_key, "next_page_token": token,
+                      "chips": chips}
             data = request_json(build_url("https://serpapi.com/search.json", params), cancel=cancel, timeout=60)
             if data.get("error") and not data.get("jobs_results"):
                 if "hasn't returned any results" in str(data["error"]):

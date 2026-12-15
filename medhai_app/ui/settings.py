@@ -25,6 +25,13 @@ from medhai_app.config import (
     _normalize_app_password,
     save_config,
 )
+from medhai_app.linkedin import (
+    DEFAULT_COMMENT_SIGNOFF,
+    DEFAULT_COMMENT_SIGNOFF_SHORT,
+    DEFAULT_LINKEDIN_INSTRUCTION,
+    DM_MAX_DEFAULT,
+    NOTE_MAX_DEFAULT,
+)
 from medhai_app.emailer import (
     _WORKING_SMTP_STRATEGY,
     SMTP_PRESETS,
@@ -328,6 +335,82 @@ class SettingsMixin:
             "1.0", self.config.get("resume_tailor_instructions", DEFAULT_RESUME_TAILOR_INSTRUCTION)
         )
 
+        # ---- 7. LinkedIn writing style ----
+        li = make_card(
+            page,
+            "LinkedIn writing style",
+            "One style guide for every LinkedIn comment, DM and connection note MedhAI writes. "
+            "Edit it to sound like you.",
+        )
+        li.grid(row=5, column=0, columnspan=2, sticky="nsew", pady=(gap, 0))
+        ttk.Button(
+            li.actions, text="Reset to default", style="SmallGhost.TButton",
+            command=self._reset_linkedin_instructions,
+        ).pack(side=tk.RIGHT)
+        lb = li.body
+        lb.columnconfigure(0, weight=1)
+        limits = ttk.Frame(lb)
+        limits.grid(row=0, column=0, sticky="w", pady=(0, S(8)))
+        ttk.Label(limits, text="Connection note limit", style="Field.TLabel").pack(side=tk.LEFT)
+        self.li_note_max_var = tk.StringVar(value=str(self.config.get("linkedin_note_max_chars", NOTE_MAX_DEFAULT)))
+        note_combo = ttk.Combobox(limits, textvariable=self.li_note_max_var, values=("200", "300"), width=6)
+        note_combo.pack(side=tk.LEFT, padx=(S(8), S(4)))
+        ttk.Label(limits, text="chars", style="FieldHint.TLabel").pack(side=tk.LEFT, padx=(0, S(24)))
+        Tooltip(note_combo, "LinkedIn allows 200 characters in an invitation note on free accounts, 300 with Premium.")
+        ttk.Label(limits, text="DM length limit", style="Field.TLabel").pack(side=tk.LEFT)
+        self.li_dm_max_var = tk.StringVar(value=str(self.config.get("linkedin_dm_max_chars", DM_MAX_DEFAULT)))
+        ttk.Entry(limits, textvariable=self.li_dm_max_var, width=7).pack(side=tk.LEFT, padx=(S(8), S(4)))
+        ttk.Label(limits, text="chars", style="FieldHint.TLabel").pack(side=tk.LEFT)
+        contact = ttk.Frame(lb)
+        contact.grid(row=1, column=0, sticky="w", pady=(0, S(8)))
+        ttk.Label(contact, text="Add my contact details to", style="Field.TLabel").pack(side=tk.LEFT, padx=(0, S(10)))
+        self.li_contact_dm_var = tk.BooleanVar(value=self.config.get("linkedin_contact_in_dm", True))
+        self.li_contact_comment_var = tk.BooleanVar(value=self.config.get("linkedin_contact_in_comment", True))
+        self.li_contact_note_var = tk.BooleanVar(value=self.config.get("linkedin_contact_in_note", True))
+        ttk.Checkbutton(contact, text="DMs", variable=self.li_contact_dm_var).pack(side=tk.LEFT, padx=(0, S(14)))
+        cb_comment = ttk.Checkbutton(contact, text="Comments on hiring posts", variable=self.li_contact_comment_var)
+        cb_comment.pack(side=tk.LEFT, padx=(0, S(14)))
+        ttk.Checkbutton(contact, text="Connection notes (email, if it fits)",
+                        variable=self.li_contact_note_var).pack(side=tk.LEFT)
+        Tooltip(contact, "Read from the C2C or W2 signature above (whichever the JD uses): email, phone and\n"
+                         "links such as Portfolio or GitHub. Comments are public, so they never get the phone number.")
+        Tooltip(cb_comment, "Comments are public: only email and links are added, never your phone number.")
+        ttk.Label(lb, text="About me (facts not on your resume)", style="Field.TLabel").grid(
+            row=2, column=0, sticky="w", pady=(S(4), S(2)))
+        ttk.Label(
+            lb, text="Where you live and your time zone, availability, relocation / onsite, visa, preferences. "
+            "Used for the fit verdict and lines like “available immediately and ready to relocate to …”.",
+            style="FieldHint.TLabel", wraplength=S(900), justify=tk.LEFT,
+        ).grid(row=3, column=0, sticky="w", pady=(0, S(4)))
+        about_box = ModernText(lb, height=4)
+        about_box.grid(row=4, column=0, sticky="nsew")
+        self.li_about_text = about_box.text
+        self.li_about_text.insert("1.0", self.config.get("linkedin_about_me") or "")
+
+        sign = ttk.Frame(lb)
+        sign.grid(row=5, column=0, sticky="ew", pady=(S(10), 0))
+        sign.columnconfigure(1, weight=1)
+        ttk.Label(sign, text="Comment ending (post has an email)", style="Field.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, S(10)), pady=S(3))
+        self.li_signoff_var = tk.StringVar(value=self.config.get("linkedin_comment_signoff") or DEFAULT_COMMENT_SIGNOFF)
+        ttk.Entry(sign, textvariable=self.li_signoff_var).grid(row=0, column=1, sticky="ew", pady=S(3))
+        ttk.Label(sign, text="Comment ending (no email in post)", style="Field.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, S(10)), pady=S(3))
+        self.li_signoff_short_var = tk.StringVar(
+            value=self.config.get("linkedin_comment_signoff_short") or DEFAULT_COMMENT_SIGNOFF_SHORT)
+        ttk.Entry(sign, textvariable=self.li_signoff_short_var).grid(row=1, column=1, sticky="ew", pady=S(3))
+        ttk.Label(
+            sign, text="Placeholders: {website} {email} {github} {phone} {name}, filled from the profile's signature, "
+            "then its resume. A part whose value is missing is left out.",
+            style="FieldHint.TLabel",
+        ).grid(row=2, column=0, columnspan=2, sticky="w")
+
+        ttk.Label(lb, text="Writing style", style="Field.TLabel").grid(row=6, column=0, sticky="w", pady=(S(12), S(4)))
+        li_box = ModernText(lb, height=12, font=FONTS["mono_small"])
+        li_box.grid(row=7, column=0, sticky="nsew")
+        self.linkedin_text = li_box.text
+        self.linkedin_text.insert("1.0", self.config.get("linkedin_instructions") or DEFAULT_LINKEDIN_INSTRUCTION)
+
         self._update_pw_length_badges()
         self._toggle_show_secrets()
 
@@ -570,6 +653,15 @@ class SettingsMixin:
             "Prompts Updated",
             "Loaded the latest human-tone Email & Skill-Only Resume Tailoring prompts (with Experience & Role Lock) and saved!",
         )
+
+    def _reset_linkedin_instructions(self) -> None:
+        self.linkedin_text.delete("1.0", tk.END)
+        self.linkedin_text.insert("1.0", DEFAULT_LINKEDIN_INSTRUCTION)
+        self.li_note_max_var.set(str(NOTE_MAX_DEFAULT))
+        self.li_signoff_var.set(DEFAULT_COMMENT_SIGNOFF)
+        self.li_signoff_short_var.set(DEFAULT_COMMENT_SIGNOFF_SHORT)
+        self.li_dm_max_var.set(str(DM_MAX_DEFAULT))
+        self._sync_config_from_ui()
 
     def _get_all_configured_passwords(self) -> list[str]:
         pws = []
@@ -1149,6 +1241,19 @@ class SettingsMixin:
         self.config["followup_template"] = self.followup_text.get("1.0", tk.END).strip()
         self.config["gem_instructions"] = self.gem_text.get("1.0", tk.END).strip()
         self.config["resume_tailor_instructions"] = self.tailor_text.get("1.0", tk.END).strip()
+        if hasattr(self, "linkedin_text"):
+            self.config["linkedin_instructions"] = (
+                self.linkedin_text.get("1.0", tk.END).strip() or DEFAULT_LINKEDIN_INSTRUCTION
+            )
+            self.config["linkedin_note_max_chars"] = max(100, min(300, _safe_int(self.li_note_max_var.get(), NOTE_MAX_DEFAULT)))
+            self.config["linkedin_dm_max_chars"] = max(200, min(8000, _safe_int(self.li_dm_max_var.get(), DM_MAX_DEFAULT)))
+            self.config["linkedin_contact_in_dm"] = self.li_contact_dm_var.get()
+            self.config["linkedin_contact_in_comment"] = self.li_contact_comment_var.get()
+            self.config["linkedin_contact_in_note"] = self.li_contact_note_var.get()
+            self.config["linkedin_about_me"] = self.li_about_text.get("1.0", tk.END).strip()
+            self.config["linkedin_comment_signoff"] = self.li_signoff_var.get().strip() or DEFAULT_COMMENT_SIGNOFF
+            self.config["linkedin_comment_signoff_short"] = (
+                self.li_signoff_short_var.get().strip() or DEFAULT_COMMENT_SIGNOFF_SHORT)
         self.config["dry_run"] = self.dry_run_var.get()
         self.config["review_before_send"] = self.review_popup_var.get()
         self.config["duplicate_guard"] = self.dup_guard_var.get()

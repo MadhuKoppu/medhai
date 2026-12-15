@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
 from pathlib import Path
 
+from medhai_app.linkedin import (
+    DEFAULT_COMMENT_SIGNOFF,
+    DEFAULT_COMMENT_SIGNOFF_SHORT,
+    DEFAULT_LINKEDIN_INSTRUCTION,
+    DM_MAX_DEFAULT,
+    NOTE_MAX_DEFAULT,
+    OLD_DEFAULT_LINKEDIN_HASHES,
+)
 from medhai_app.providers import AI_PROVIDERS
 
 INITIAL_CWD = Path.cwd().resolve()
@@ -132,7 +141,7 @@ _DISCOVERY_FREE_SOURCES = ["directory", "hackernews", "weworkremotely", "remotiv
                            "jobicy", "workingnomads", "arbeitnow"]
 
 DEFAULT_CONFIG = {
-    "ai_provider": "Google Gemini",
+    "ai_provider": "Anthropic (Claude)",
     "gemini_api_key": os.environ.get("GEMINI_API_KEY", ""),
     "gemini_model": "gemini-3.8-flash",
     # Per-provider saved API keys and preferred models so switching providers never loses keys
@@ -183,6 +192,18 @@ DEFAULT_CONFIG = {
     "followup_template": DEFAULT_FOLLOWUP_TEMPLATE,
     "gem_instructions": DEFAULT_GEM_INSTRUCTION,
     "resume_tailor_instructions": DEFAULT_RESUME_TAILOR_INSTRUCTION,
+    # LinkedIn writer: one style guide used for every comment, DM and connection note
+    "linkedin_instructions": DEFAULT_LINKEDIN_INSTRUCTION,
+    "linkedin_note_max_chars": NOTE_MAX_DEFAULT,  # 200 on free accounts, 300 with Premium
+    "linkedin_dm_max_chars": DM_MAX_DEFAULT,
+    # Contact details (email, phone, website links) from the C2C / W2 signature
+    "linkedin_contact_in_dm": True,  # name, email, phone and links under every DM
+    "linkedin_contact_in_comment": True,  # email and links (never phone) on hiring-post comments
+    "linkedin_contact_in_note": True,  # email in a connection note when it still fits
+    # Facts about you that are not on a resume: location / time zone, availability, relocation, visa
+    "linkedin_about_me": "",
+    "linkedin_comment_signoff": DEFAULT_COMMENT_SIGNOFF,  # when the post has an email for the resume
+    "linkedin_comment_signoff_short": DEFAULT_COMMENT_SIGNOFF_SHORT,  # when it doesn't
     "prompt_version": 5,
     # Workflow Toggles
     "dry_run": False,
@@ -217,7 +238,7 @@ DEFAULT_CONFIG = {
     "discovery_work_auth": "Any",
     "discovery_exclude_no_c2c": False,
     "discovery_everify_only": False,
-    "discovery_hide_no_jd": False,
+    "discovery_hide_no_jd": True,
     # Job discovery: spam, scams and ghost jobs
     "discovery_skip_scam": True,
     "discovery_skip_spam": True,
@@ -301,6 +322,16 @@ def load_config() -> dict:
                 if config.get("gemini_model") == "gemini-2.5-flash":
                     config["gemini_model"] = "gemini-3.8-flash"
                     config["provider_models"]["Google Gemini"] = "gemini-3.8-flash"
+                # Prefer Claude for existing users who already configured an Anthropic key.
+                if (
+                    saved.get("ai_provider") == "Google Gemini"
+                    and config["provider_api_keys"].get("Anthropic (Claude)")
+                ):
+                    config["ai_provider"] = "Anthropic (Claude)"
+                if str(config["provider_models"].get("Anthropic (Claude)", "")).startswith("claude-3"):
+                    config["provider_models"]["Anthropic (Claude)"] = "claude-sonnet-4-5"
+                if "discovery_hide_no_jd" not in saved:
+                    config["discovery_hide_no_jd"] = True
 
                 if saved.get("sender_email") and not config.get("c2c_sender_email"):
                     config["c2c_sender_email"] = saved["sender_email"]
@@ -314,6 +345,9 @@ def load_config() -> dict:
                     config["discovery_sources_rev"] = 2
                 if saved.get("discovery_remote_only") and "discovery_work_mode" not in saved:
                     config["discovery_work_mode"] = "Remote"  # "Remote only" became the Work mode filter
+                saved_style = str(saved.get("linkedin_instructions") or "")
+                if saved_style and hashlib.sha256(saved_style.encode()).hexdigest()[:16] in OLD_DEFAULT_LINKEDIN_HASHES:
+                    config["linkedin_instructions"] = DEFAULT_LINKEDIN_INSTRUCTION  # untouched old default: upgrade
                 if int(config.get("smtp_port") or 587) == 465:
                     config["smtp_port"] = 587
                 if int(saved.get("prompt_version") or 1) < 5:

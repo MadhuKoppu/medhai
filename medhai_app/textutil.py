@@ -5,10 +5,27 @@ from __future__ import annotations
 import re
 
 
+_OBFUSCATED_AT = re.compile(r"\s*(?:\[\s*at\s*\]|\(\s*at\s*\)|\{\s*at\s*\}|\s+at\s+)\s*", re.IGNORECASE)
+_OBFUSCATED_DOT = re.compile(r"\s*(?:\[\s*dot\s*\]|\(\s*dot\s*\)|\{\s*dot\s*\}|\s+dot\s+)\s*", re.IGNORECASE)
+_OBFUSCATED_EMAIL = re.compile(
+    r"\b[a-zA-Z0-9._%+\-]+(?:\s*(?:\[\s*at\s*\]|\(\s*at\s*\)|\{\s*at\s*\}))\s*[a-zA-Z0-9\-]+"
+    r"(?:(?:\s*(?:\[\s*dot\s*\]|\(\s*dot\s*\)|\{\s*dot\s*\}|\s+dot\s+)\s*|\.)[a-zA-Z0-9\-]+)+",
+    re.IGNORECASE,
+)
+
+
+def _deobfuscate_emails(text: str) -> str:
+    """Turn 'jane [at] acme [dot] com' / 'jane(at)acme.com' (common in LinkedIn posts) into real addresses."""
+    def _fix(m: re.Match) -> str:
+        s = _OBFUSCATED_AT.sub("@", m.group(0), count=1)
+        return _OBFUSCATED_DOT.sub(".", s)
+    return _OBFUSCATED_EMAIL.sub(_fix, text or "")
+
+
 def extract_emails_regex(text: str, sender_email: str = "") -> list[str]:
-    """Extract all valid email addresses from raw JD text using regex."""
+    """Extract all valid email addresses from raw JD text using regex (obfuscated forms included)."""
     pattern = r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}"
-    found = re.findall(pattern, text)
+    found = re.findall(pattern, _deobfuscate_emails(text or ""))
     seen = set()
     unique = []
     for email_addr in found:

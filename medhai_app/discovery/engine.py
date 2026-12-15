@@ -94,6 +94,7 @@ class SourceSettings:
 class SourceReport:
     label: str
     fetched: int = 0
+    kept: int = 0  # how many of its postings passed your filters
     error: str = ""
     seconds: float = 0.0
     group: str = ""  # set for the built-in employers, which are summarised as one line
@@ -249,6 +250,8 @@ def run_discovery(
                 try:
                     jobs, rep.seconds = fut.result()
                     rep.fetched = len(jobs)
+                    for j in jobs:
+                        j.origin = label
                     raw.extend(jobs)
                 except Cancelled:
                     cancelled = True
@@ -270,6 +273,11 @@ def run_discovery(
     if query.seen_skips:
         funnel["seen"] = len(query.seen_skips)
     jobs = postprocess(raw, query, store, resume_text, applied_urls or set(), applied_emails or set(), funnel)
+    kept: dict[str, int] = {}
+    for j in jobs:
+        kept[j.origin] = kept.get(j.origin, 0) + 1
+    for rep in reports:
+        rep.kept = kept.get(rep.label, 0)
     return DiscoveryResult(jobs=jobs, reports=reports, total_fetched=len(raw), cancelled=cancelled, funnel=funnel)
 
 
@@ -325,6 +333,8 @@ def postprocess(
         job.match, job.matched_skills, job.missing_skills = score_against_resume(
             f"{job.title}\n{job.description}", resume_skills
         )
+        if job.is_snippet:
+            job.match = None  # a 300-character preview names 2-3 skills: any % from it is noise
         if query.match_rejected(job):
             funnel["match"] = funnel.get("match", 0) + 1
             continue
@@ -333,6 +343,7 @@ def postprocess(
             funnel["seen"] = funnel.get("seen", 0) + 1
             continue
         job.title_hit = query.title_match(job)
+        job.keyword_hits = query.keyword_hits(job)
         job.dismissed = job.uid in store.dismissed
         job.applied = bool(
             job.uid in store.applied
@@ -340,11 +351,39 @@ def postprocess(
             or (job.apply_url and job.apply_url in applied_urls)
             or (job.contact and job.contact.lower() in applied_emails)
         )
+        job.relevance = relevance_score(job, bool(query.keywords), bool(resume_skills))
         jobs.append(job)
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
-    # Keyword in the title first, then resume match, then newest.
-    jobs.sort(key=lambda j: (j.title_hit, j.match if j.match is not None else -1, j.posted or epoch), reverse=True)
+    jobs.sort(key=lambda j: (j.relevance, j.posted or epoch), reverse=True)
     return jobs
+
+
+def relevance_score(job: Job, has_keywords: bool = True, has_resume: bool = True) -> int:
+    """
+    0-100 ranking that works for any search: how central your keywords are, how well the full JD
+    matches your resume, whether there is a real JD to act on, how fresh it is and whether you can
+    email someone. Snippet-only and passing-mention jobs sink below real matches instead of
+    crowding the top of the list.
+    """
+    score = 0.0
+    if has_keywords:
+        score += 35 if job.title_hit else 0
+        score += min(job.keyword_hits, 6) * 2.5  # up to 15: the keyword runs through the JD
+    else:
+        score += 25
+    if job.match is not None:
+        score += job.match * 0.25  # up to 25
+    elif not has_resume:
+        score += 10
+    score += 0 if job.is_snippet else 10  # a full JD: eligibility checks actually ran on it
+    age = job.age_days()
+    if age is not None:
+        score += max(0.0, 10 - 2 * age)  # up to 10: today's postings get the most replies
+    if job.contact:
+        score += 5
+    if job.quality_flags:
+        score -= 10
+    return max(0, min(100, round(score)))
 
 
 def _richness(job: Job) -> tuple:

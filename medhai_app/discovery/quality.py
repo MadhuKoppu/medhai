@@ -52,6 +52,8 @@ _SCAM = re.compile(
 _SPAM = re.compile(
     r"\bhot\s?list\b|\bbench\s+(sales|consultants?|list|resources)\b|\b(our|my)\s+(available|bench)\s+consultants?\b|"
     r"\bconsultants?\s+(are\s+)?available\s+(for|immediately)\b|\bavailable\s+consultants?\b|"
+    r"\b(submit|send)\s+(your\s+)?(resume|profile|candidate)\b[^.\n]{0,60}\b(pay\s*rate|vendor|corp.?to.?corp|c2c|w2)\b|"
+    r"\b(we|our\s+vendors?)\s+(have|currently\s+have)\s+(multiple|several)\s+(openings?|requirements?|positions?)\b|"
     r"\b(updated|daily)\s+hot\s?list\b|\bunsubscribe\b[^.\n]{0,40}\b(hotlist|requirements)\b",
     re.IGNORECASE,
 )
@@ -75,7 +77,8 @@ _GHOST_BODY = re.compile(
 _SCAM_WORDS = ("telegram", "whatsapp", "whats app", "signal", "hangout", "wickr", "kik", " fee", "purchase", "buy ",
                "check", "cheque", "reship", "re-ship", "package", "mystery", "paid in", "paid with", "paid via", "earn",
                "send", "data entry", "no experience", "no interview")
-_SPAM_WORDS = ("hotlist", "hot list", "bench", "consultant", "unsubscribe")
+_SPAM_WORDS = ("hotlist", "hot list", "bench", "consultant", "unsubscribe", "submit your resume",
+               "send your resume", "pay rate", "vendor")
 _GHOST_WORDS = ("evergreen", "pipeline", "future", "ongoing", "continuous", "no current", "no immediate",
                 "not a current", "not an active", "on file", "talent pool", "talent bench")
 _SHOUTY = re.compile(r"!{2,}|\${3,}|\b(urgent|immediate|asap)\b[^a-z]{0,3}!+", re.IGNORECASE)

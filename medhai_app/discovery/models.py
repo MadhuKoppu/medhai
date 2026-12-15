@@ -36,6 +36,8 @@ class Job:
     matched_skills: list[str] = field(default_factory=list)
     missing_skills: list[str] = field(default_factory=list)
     title_hit: bool = False  # a keyword is in the title (not only in the description)
+    keyword_hits: int = 0  # how often your keywords appear in the JD
+    relevance: int = 0  # 0-100 ranking score (engine.relevance_score)
     # Read from the JD by eligibility.analyze_job
     sponsorship: str = ""  # "No", "Yes" or "" (not stated)
     citizenship: str = ""  # "US citizen", "US citizen / GC" or ""
@@ -51,9 +53,16 @@ class Job:
     seniority: str = ""
     years_min: int | None = None  # most years of experience the JD asks for
     pay_min: int | None = None  # lowest annual pay stated (USD)
+    origin: str = ""  # the search source that returned it (Source report label)
     is_new: bool = False
     applied: bool = False
     dismissed: bool = False
+
+    @property
+    def is_snippet(self) -> bool:
+        """Only a short preview of the JD (Jooble, Adzuna, ...): skills, visa and pay can't be judged from it."""
+        desc = self.description or ""
+        return len(desc) < 700 or "shows a snippet" in desc or "shows a short snippet" in desc
 
     @property
     def uid(self) -> str:

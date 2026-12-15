@@ -763,10 +763,26 @@ class ScrollFrame(ttk.Frame):
             widget = self.winfo_containing(event.x_root, event.y_root)
         except Exception:
             return
+        if getattr(event, "num", None) == 4:
+            step = -1
+        elif getattr(event, "num", None) == 5:
+            step = 1
+        else:
+            step = -1 if event.delta > 0 else 1
+            step *= max(1, abs(event.delta) // 120)
         node = widget
         while node is not None:
-            if isinstance(node, (tk.Text, ttk.Treeview, tk.Listbox)):
+            if isinstance(node, (ttk.Treeview, tk.Listbox)):
                 return  # let scrollable children handle their own wheel
+            if isinstance(node, tk.Text):
+                # A text box scrolls itself while it can; at its top / bottom (or when it all fits)
+                # the wheel moves the page, so a page full of text boxes can still be scrolled.
+                try:
+                    first, last = node.yview()
+                except Exception:
+                    return
+                if (step < 0 and first > 0.0) or (step > 0 and last < 1.0):
+                    return
             if node is self:
                 break
             node = getattr(node, "master", None)
@@ -775,11 +791,4 @@ class ScrollFrame(ttk.Frame):
         first, last = self.canvas.yview()
         if first <= 0.0 and last >= 1.0:
             return
-        if getattr(event, "num", None) == 4:
-            step = -1
-        elif getattr(event, "num", None) == 5:
-            step = 1
-        else:
-            step = -1 if event.delta > 0 else 1
-            step *= max(1, abs(event.delta) // 120)
         self.canvas.yview_scroll(step * 3, "units")
