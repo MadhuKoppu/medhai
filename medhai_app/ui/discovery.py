@@ -47,6 +47,7 @@ from medhai_app.discovery.filters import (
     is_contract_type,
     split_terms,
 )
+from medhai_app.discovery.links import LINK_AGGREGATOR, LINK_LABELS
 from medhai_app.discovery.models import Job
 from medhai_app.discovery.quality import FLAG_LABELS, FREE_MAIL, assess_job, email_domain
 from medhai_app.discovery.search_apis import ADZUNA_COUNTRIES
@@ -380,14 +381,18 @@ class DiscoveryMixin:
             "contacted": check(6, "Skip recruiters I've already emailed", "discovery_skip_contacted", False,
                                "Uses your History: drops JDs whose recruiter email domain you already sent an\n"
                                "application to (free-mail domains are ignored)."),
+            "aggregator": check(7, "Skip sign-up / lead-gen sites (Lensa, Jooble, JobLeads…)", "discovery_skip_aggregator",
+                                True, "Re-listing sites that put a sign-up wall or 'create a profile' form in front of\n"
+                                "the posting and then email you more listings. A job is only hidden when it has\n"
+                                "no better link (company site or a real board) and no recruiter email."),
         }
         lbl = ttk.Label(b, text="Block list", style="Field.TLabel")
-        lbl.grid(row=7, column=0, sticky="w", pady=(S(10), S(3)))
+        lbl.grid(row=8, column=0, sticky="w", pady=(S(10), S(3)))
         Tooltip(lbl, "One per line or comma-separated: a company name ('Acme Staffing'), an email domain\n"
                      "('spamvendor.com') or a website. Matching jobs never show up. 'Block' in the\n"
                      "job details adds to this list.")
         box = ModernText(b, height=3, mono=True)
-        box.grid(row=8, column=0, sticky="ew")
+        box.grid(row=9, column=0, sticky="ew")
         self.disc_blocked_text = box.text
         self.disc_blocked_text.insert("1.0", cfg.get("discovery_blocked", ""))
         self.disc_blocked_text.bind("<KeyRelease>", lambda _e: self._disc_schedule_render())
@@ -784,6 +789,7 @@ class DiscoveryMixin:
             skip_repost=cfg["discovery_skip_repost"],
             skip_no_company=cfg["discovery_skip_no_company"],
             skip_free_email=cfg["discovery_skip_free_email"],
+            skip_aggregator=cfg.get("discovery_skip_aggregator", True),
             blocked=split_terms(cfg["discovery_blocked"]),
             skip_domains=self._disc_contacted_domains() if cfg["discovery_skip_contacted"] else frozenset(),
         )
@@ -1151,6 +1157,16 @@ class DiscoveryMixin:
         if blocks_visa_holders(job):
             checks.append("⚠ not open to candidates who need sponsorship")
         meta += "\n" + "  ·  ".join(checks)
+        link = job.apply_url or job.url
+        if link:
+            host = re.sub(r"^https?://(www\.)?", "", link).split("/")[0]
+            mark = "⚠" if job.link_kind == LINK_AGGREGATOR else "↗"
+            meta += f"\n{mark} Apply link: {LINK_LABELS.get(job.link_kind, 'Other site')} · {host}"
+            if job.link_kind == LINK_AGGREGATOR:
+                meta += "  (sign-up / lead-gen site: search the company's careers page for this opening instead)"
+        if job.other_links:
+            meta += "\n   Also on: " + ", ".join(
+                f"{lab or re.sub(r'^https?://(www[.])?', '', u).split('/')[0]}" for lab, u in job.other_links[:4])
         my_status = self.disc_auth_var.get()
         if my_status != ANY:
             why = auth_blocked_for(job, my_status)

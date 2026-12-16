@@ -54,6 +54,8 @@ class Job:
     years_min: int | None = None  # most years of experience the JD asks for
     pay_min: int | None = None  # lowest annual pay stated (USD)
     origin: str = ""  # the search source that returned it (Source report label)
+    link_kind: str = ""  # links.LINK_*: where the apply link goes (company site, job board, sign-up site)
+    other_links: list = field(default_factory=list)  # [[label, url], ...] other places to apply, best first
     is_new: bool = False
     applied: bool = False
     dismissed: bool = False

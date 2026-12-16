@@ -308,6 +308,7 @@ class SearchQuery:
     skip_repost: bool = True
     skip_no_company: bool = True
     skip_free_email: bool = False
+    skip_aggregator: bool = True  # hide jobs whose only link is a sign-up / lead-gen re-lister
     blocked: list[str] = field(default_factory=list)  # company names, email domains or websites
     skip_domains: frozenset = field(default_factory=frozenset, repr=False)  # recruiter domains you already emailed
     # Set by the engine when only_new is on: "k:<dedup key>" of every job found before, so
@@ -432,6 +433,9 @@ class SearchQuery:
             return "type"
         if self.only_with_email and not job.contact:
             return "email"
+        # A re-lister link is only a problem when there's nothing else: a recruiter email still works.
+        if self.skip_aggregator and job.link_kind == "aggregator" and not job.contact:
+            return "aggregator"
         return None
 
     def detail_reject_reason(self, job: Job, live: bool = False) -> str | None:
@@ -529,6 +533,7 @@ REJECT_LABELS = {
     "location": "were in other locations",
     "type": "were a different job type",
     "email": "had no recruiter email",
+    "aggregator": "only linked to sign-up / lead-gen sites (Lensa, Jooble, JobLeads…), not the employer",
     "mode": "had a different work mode (remote / hybrid / on-site)",
     "no_jd": "had no job description to check",
     "auth": "rule out your work authorization",

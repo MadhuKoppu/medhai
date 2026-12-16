@@ -21,6 +21,7 @@ from medhai_app.discovery.filters import (
     SearchQuery,
 )
 from medhai_app.discovery.http import HttpError, build_url, request_json
+from medhai_app.discovery.links import LINK_AGGREGATOR, LINK_BOARD, LINK_DIRECT, best_link, classify_name
 from medhai_app.discovery.models import Job
 from medhai_app.discovery.textclean import (
     html_to_text,
@@ -81,7 +82,7 @@ def adzuna(query: SearchQuery, app_id: str, app_key: str, country: str = "us",
                     posted=parse_date(j.get("created")), url=j.get("redirect_url", ""),
                     apply_url=j.get("redirect_url", ""),
                     description=strip_tags(j.get("description", "")) + "\n\n(Adzuna shows a short snippet; open the posting for the full description.)",
-                    salary=salary, external_id=str(j.get("id")),
+                    salary=salary, external_id=str(j.get("id")), link_kind=LINK_AGGREGATOR,
                 ))
             if len(batch) < 50:
                 break
@@ -114,13 +115,21 @@ def jsearch(query: SearchQuery, api_key: str, country: str = "us",
             salary = ""
             if j.get("job_min_salary"):
                 salary = f"{j.get('job_min_salary')}–{j.get('job_max_salary') or ''} {j.get('job_salary_period') or ''}".strip()
+            options = [(publisher, j.get("job_apply_link", ""))] + [
+                (o.get("publisher", ""), o.get("apply_link", "")) for o in j.get("apply_options") or []]
+            direct = [(lab, u) for lab, u in options[1:] if u and any(
+                o.get("is_direct") and o.get("apply_link") == u for o in j.get("apply_options") or [])]
+            apply, kind, others = best_link(direct + options, j.get("employer_name", ""))
+            if j.get("job_apply_is_direct") and apply == j.get("job_apply_link"):
+                kind = LINK_DIRECT
             jobs.setdefault(str(j.get("job_id")), Job(
                 source=f"JSearch · {publisher}" if publisher else "JSearch", title=j.get("job_title", ""),
                 company=j.get("employer_name", ""), location=loc_txt or ("Remote" if j.get("job_is_remote") else ""),
                 remote=bool(j.get("job_is_remote")), employment=j.get("job_employment_type", ""),
                 posted=parse_date(j.get("job_posted_at_datetime_utc") or j.get("job_posted_at_timestamp")),
-                url=j.get("job_apply_link") or j.get("job_google_link", ""), apply_url=j.get("job_apply_link", ""),
+                url=apply or j.get("job_google_link", ""), apply_url=apply,
                 description=j.get("job_description", ""), salary=salary, external_id=str(j.get("job_id")),
+                link_kind=kind, other_links=[list(o) for o in others[:5]],
             ))
     return list(jobs.values())
 
@@ -158,6 +167,7 @@ def usajobs(query: SearchQuery, api_key: str, email: str, cancel: threading.Even
                 employment=schedule, posted=parse_date(d.get("PublicationStartDate")),
                 url=d.get("PositionURI", ""), apply_url=(d.get("ApplyURI") or [""])[0], description=desc,
                 salary=salary, external_id=str(d.get("PositionID") or item.get("MatchedObjectId")),
+                link_kind=LINK_DIRECT,
             ))
     return list(jobs.values())
 
@@ -192,6 +202,9 @@ def jooble(query: SearchQuery, api_key: str, country: str = "us", cancel: thread
                     posted=parse_date(j.get("updated")), url=j.get("link", ""), apply_url=j.get("link", ""),
                     description=html_to_text(j.get("snippet", "")) + JOOBLE_NOTE,
                     salary=j.get("salary", ""), external_id=str(j.get("id") or j.get("link")),
+                    # Every Jooble link goes through jooble.org to the re-lister it came from.
+                    link_kind=LINK_BOARD if classify_name(j.get("source", "")) in (LINK_BOARD, LINK_DIRECT)
+                    else LINK_AGGREGATOR,
                 ))
             if len(batch) < 50:
                 break
@@ -229,8 +242,12 @@ def serpapi_google_jobs(query: SearchQuery, api_key: str, country: str = "us",
                 raise HttpError(0, f"SerpApi: {data['error']}")
             for j in data.get("jobs_results") or []:
                 ext = j.get("detected_extensions") or {}
-                options = j.get("apply_options") or []
-                apply = options[0].get("link", "") if options else ""
+                # Google lists several places to apply; the first is often a sign-up site. Take the
+                # employer's own site, then a real board, never an aggregator if anything else exists.
+                options = [(o.get("title", ""), o.get("link", "")) for o in j.get("apply_options") or []]
+                apply, kind, others = best_link(options, j.get("company_name", ""))
+                if not options:
+                    kind = classify_name(j.get("via") or "")
                 highlights = "\n\n".join(
                     f"{h.get('title', '')}:\n" + "\n".join(f"- {x}" for x in h.get("items") or [])
                     for h in j.get("job_highlights") or [] if h.get("items"))
@@ -243,6 +260,7 @@ def serpapi_google_jobs(query: SearchQuery, api_key: str, country: str = "us",
                     url=apply or j.get("share_link", ""), apply_url=apply,
                     description=(j.get("description") or "") + (f"\n\n{highlights}" if highlights else ""),
                     salary=ext.get("salary", ""), external_id=str(j.get("job_id"))[:200],
+                    link_kind=kind, other_links=[list(o) for o in others[:5]],
                 ))
             token = (data.get("serpapi_pagination") or {}).get("next_page_token")
             if not token:

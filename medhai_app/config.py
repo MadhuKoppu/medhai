@@ -246,6 +246,7 @@ DEFAULT_CONFIG = {
     "discovery_skip_repost": True,
     "discovery_skip_no_company": True,
     "discovery_skip_free_email": True,
+    "discovery_skip_aggregator": True,
     "discovery_skip_contacted": False,
     "discovery_blocked": "",
     "discovery_view": "all",

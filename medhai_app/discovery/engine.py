@@ -25,6 +25,7 @@ from medhai_app.discovery.quality import assess_job
 from medhai_app.discovery.filters import REJECT_LABELS, SearchQuery, classify_job_type
 from medhai_app.discovery.http import Cancelled
 from medhai_app.discovery.inbox import fetch_inbox_jobs
+from medhai_app.discovery.links import LINK_AGGREGATOR, LINK_BOARD, LINK_DIRECT, classify_url
 from medhai_app.discovery.models import Job
 from medhai_app.discovery.skills import extract_skills, score_against_resume
 from medhai_app.discovery.store import DiscoveryStore
@@ -313,6 +314,8 @@ def postprocess(
         if not job.contact and job.source not in _ATS_SOURCES:
             job.contact = pick_contact(job.emails)
         job.job_type = classify_job_type(job)
+        if not job.link_kind:
+            job.link_kind = _link_kind(job)
         reason = query.basic_reject_reason(job)
         if not reason:
             analyze_job(job)  # sponsorship, citizenship, clearance, work mode, level, years, pay
@@ -381,13 +384,32 @@ def relevance_score(job: Job, has_keywords: bool = True, has_resume: bool = True
         score += max(0.0, 10 - 2 * age)  # up to 10: today's postings get the most replies
     if job.contact:
         score += 5
+    score += {LINK_DIRECT: 6, LINK_BOARD: 2, LINK_AGGREGATOR: -15}.get(job.link_kind, 0)
     if job.quality_flags:
         score -= 10
     return max(0, min(100, round(score)))
 
 
+_BOARD_SOURCE_NAMES = {"Remotive", "Remote OK", "Himalayas", "Arbeitnow", "Jobicy", "We Work Remotely",
+                       "Working Nomads", "Hacker News"}
+_LINK_RANK = {LINK_DIRECT: 3, LINK_BOARD: 2, "": 1, LINK_AGGREGATOR: 0}
+
+
+def _link_kind(job: Job) -> str:
+    if job.source in _ATS_SOURCES:
+        return LINK_DIRECT
+    if job.source == "Inbox":
+        return ""  # a recruiter email, not a link
+    kind = classify_url(job.apply_url or job.url, job.company)
+    if not kind and job.source in _BOARD_SOURCE_NAMES:
+        kind = LINK_BOARD
+    return kind
+
+
 def _richness(job: Job) -> tuple:
-    return (bool(job.contact), len(job.description or ""), job.posted is not None)
+    # When the same opening comes from several sources, keep the copy with the most direct link
+    # (the employer's own posting beats a Lensa re-listing of it), then the one with a contact / full JD.
+    return (bool(job.contact), _LINK_RANK.get(job.link_kind, 1), len(job.description or ""), job.posted is not None)
 
 
 __all__ = [
