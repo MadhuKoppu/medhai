@@ -42,23 +42,32 @@ def parse_ai_json_response(raw_text: str) -> dict:
     # Strip <think>...</think> blocks
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
 
+    def _load(raw: str) -> dict:
+        # strict=False: models often put real line breaks inside the "body" string.
+        data = json.loads(raw, strict=False)
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            data = data[0]
+        if not isinstance(data, dict):
+            raise ValueError("Model did not return a JSON object")
+        return data
+
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
+        return _load(text)
+    except ValueError:  # includes JSONDecodeError
         pass
 
     # Strip markdown fences
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()
     try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
+        return _load(cleaned)
+    except ValueError:
         pass
 
     # Extract outermost {...}
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end != -1 and end > start:
-        return json.loads(text[start : end + 1])
+        return _load(text[start : end + 1])
 
     raise ValueError(f"Model did not return valid JSON: {text[:240]}")
 
@@ -622,7 +631,7 @@ def process_jd_single_shot_ai(
             data.get("subject") or f"Application for {employment_type} Role"
         ),
         "body": body_text,
-        "edits": data.get("edits", []) if isinstance(data.get("edits"), list) else [],
+        "edits": [e for e in data["edits"] if isinstance(e, dict)] if isinstance(data.get("edits"), list) else [],
         "provider_used": used_provider,
         "model_used": used_model,
     }

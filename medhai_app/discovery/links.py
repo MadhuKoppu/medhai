@@ -87,7 +87,8 @@ def _matches(host: str, domains: tuple[str, ...]) -> bool:
     return any(host == d or host.endswith("." + d) for d in domains)
 
 
-def _company_key(company: str) -> str:
+def company_key(company: str) -> str:
+    """First distinctive word of a company name ("The Acme Group, Inc." -> "acme")."""
     words = [w for w in re.split(r"[^a-z0-9]+", (company or "").lower())
              if w and w not in ("inc", "llc", "ltd", "corp", "corporation", "co", "company", "the", "group",
                                 "technologies", "technology", "solutions", "services", "systems", "global")]
@@ -105,7 +106,7 @@ def classify_url(url: str, company: str = "") -> str:
         return LINK_DIRECT
     if _matches(host, _BOARDS):
         return LINK_BOARD
-    key = _company_key(company)
+    key = company_key(company)
     if key and key in host.replace("-", ""):
         return LINK_DIRECT  # the employer's own site (careers.acme.com, acme.wd5...)
     if re.match(r"(careers?|jobs|apply|work|join|talent|recruiting)\.", host) or re.search(r"/careers?\b", url or "", re.I):

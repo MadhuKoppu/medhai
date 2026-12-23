@@ -26,7 +26,7 @@ from medhai_app.resume import (
     detect_resume_true_years,
     get_cached_resume_data,
 )
-from medhai_app.textutil import extract_emails_regex, split_batch_jds
+from medhai_app.textutil import extract_emails_regex, recruiter_emails, split_batch_jds
 from medhai_app.ui.theme import FONTS, PALETTE, ModernText, S, Tooltip, make_card
 
 # ================= Batch Pipeline Helpers =================
@@ -647,6 +647,15 @@ class WorkspaceMixin:
 
         threading.Thread(target=self._process_tasks_streaming, args=(tasks,), daemon=True).start()
 
+    def _own_addresses(self) -> set[str]:
+        """Every address that is yours, so a pasted signature never becomes the recipient."""
+        cfg = self.config
+        own = {cfg.get("c2c_sender_email", ""), cfg.get("w2_sender_email", "")}
+        own |= {str(a.get("email") or "") for a in cfg.get("extra_gmail_accounts", [])}
+        for key in ("c2c_signature", "w2_signature"):
+            own |= set(extract_emails_regex(cfg.get(key, "")))
+        return own - {""}
+
     def _prepare_task(self, idx: int, total_tasks: int, task: dict, tlog: "_TaskLog") -> dict:
         """Steps 1-3 for one JD (resume read, AI call, resume edits, PDF). Runs ahead in the background."""
         task_t0 = time.perf_counter()
@@ -667,11 +676,11 @@ class WorkspaceMixin:
         )
         plain_res, _ = get_cached_resume_data(resume_path)
         true_yrs = detect_resume_true_years(plain_res)
-        regex_emails = extract_emails_regex(jd_text, sender_email=sender_email)
+        regex_emails = recruiter_emails(jd_text, self._own_addresses() | {sender_email})
         tlog.log(
             f"  • [{time.perf_counter() - task_t0:.1f}s] Step 1/4: Resume loaded "
             f"(Locked Experience: {true_yrs or 'preserved'} yrs). "
-            f"Email(s) in text: {', '.join(regex_emails) if regex_emails else 'none'}"
+            f"Recruiter email(s) in text: {', '.join(regex_emails) if regex_emails else 'none'}"
         )
 
         if self._cancel_requested:

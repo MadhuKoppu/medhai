@@ -237,8 +237,16 @@ def parse_years(text: str) -> int | None:
     return best
 
 
+# Banks give "Vice President" / "AVP" as a pay grade to hands-on engineers ("Java Developer, Assistant
+# Vice President"): it says nothing about managing people when the title also names a hands-on role.
+_BANK_GRADE = re.compile(r"\b((assistant|associate|senior|executive)\s+)?vice\s+president\b|\b[as]?vp\b", re.IGNORECASE)
+_HANDS_ON = re.compile(r"\b(developer|engineer|programmer|architect|analyst|sde|swe)\b", re.IGNORECASE)
+
+
 def seniority(title: str) -> str:
     t = title or ""
+    if _HANDS_ON.search(t):
+        t = _BANK_GRADE.sub(" ", t)
     if _LV_MANAGER.search(t):
         return LEVEL_MANAGER
     if _LV_LEAD.search(t):

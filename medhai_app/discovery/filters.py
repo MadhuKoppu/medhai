@@ -145,7 +145,7 @@ _US_DEFINITE = re.compile(
 )
 
 
-def _in_us(loc: str) -> bool:
+def in_us(loc: str) -> bool:
     # "Costa Rica, San Jose": a foreign country wins over a US-sounding city, unless the US or a
     # state is named too ("Dublin, Ohio", "Albuquerque, New Mexico", "Remote - US or Canada").
     if _FOREIGN.search(loc) and not _US_DEFINITE.search(loc):
@@ -153,6 +153,13 @@ def _in_us(loc: str) -> bool:
     if _US_STRONG.search(loc):
         return True
     return bool(_US_CODE_RE.search(loc))
+
+
+def wants_us_only(locations: list[str]) -> bool:
+    """True when every wanted location is the US as a whole, so a source can filter by country itself."""
+    return bool(locations) and all(loc.strip().lower() in _US_ALIASES - {"north america", "americas"} for loc in locations)
+
+
 _US_ALIASES = {"us", "usa", "u.s.", "u.s.a.", "united states", "united states of america", "america",
                "north america", "americas"}
 _UK_ALIASES = {"uk", "u.k.", "united kingdom", "england", "britain", "great britain"}
@@ -197,7 +204,7 @@ def location_matches(job: Job, wanted: list[str]) -> bool:
                 return True
             continue
         if a in _US_ALIASES:
-            if _in_us(loc):
+            if in_us(loc):
                 return True
             continue
         if a in _UK_ALIASES:
@@ -273,6 +280,24 @@ _TECH_TITLE_RE = re.compile(
 )
 
 
+# Titles of people who write the software. One mention of the keyword is enough for these when the
+# rest of the JD fits the resume; a tester's or security analyst's JD mentions Java in passing.
+_BUILDER_TITLE_RE = re.compile(
+    r"\b(developer|programmer|software\s+(development\s+)?engineer(ing)?|full[\s\-]?stack|back[\s\-]?end|"
+    r"application\s+engineer|applications?\s+architect|solutions?\s+architect|software\s+architect|sde|swe|"
+    r"member\s+of\s+technical\s+staff)\b", re.IGNORECASE)
+_NOT_BUILDER_RE = re.compile(
+    r"\b(test|tester|testing|qa|sdet|quality|security|network|sales|support|firmware|embedded|hardware|"
+    r"intern|internship|ui|front[\s\-]?end|business|data\s+scientist)\b", re.IGNORECASE)
+STRONG_MATCH = 70  # resume match that makes a single mention count
+OFF_TARGET_MATCH = 45  # below this, a job that only mentions the keyword is about other skills
+MIN_SHARED_SKILLS = 5  # "100% match" on two recognised skills proves nothing
+
+
+def is_builder_title(title: str) -> bool:
+    return bool(_BUILDER_TITLE_RE.search(title or "")) and not _NOT_BUILDER_RE.search(title or "")
+
+
 @dataclass
 class SearchQuery:
     keywords: list[str] = field(default_factory=list)
@@ -309,6 +334,7 @@ class SearchQuery:
     skip_no_company: bool = True
     skip_free_email: bool = False
     skip_aggregator: bool = True  # hide jobs whose only link is a sign-up / lead-gen re-lister
+    skip_off_target: bool = True  # hide jobs that only mention the keyword and barely fit the resume
     blocked: list[str] = field(default_factory=list)  # company names, email domains or websites
     skip_domains: frozenset = field(default_factory=frozenset, repr=False)  # recruiter domains you already emailed
     # Set by the engine when only_new is on: "k:<dedup key>" of every job found before, so
@@ -395,8 +421,11 @@ class SearchQuery:
             return False
         if self.blocked and job.company and matches_block_list(job, self.blocked):
             return False
-        if self.keywords and not server_searched and not self.title_match(job):
-            if not (self._body_terms() and _TECH_TITLE_RE.search(job.title)):
+        if self.keywords and not self.title_match(job):
+            # These would be rejected after the download (see keyword_reject): save the request.
+            if not self._body_terms():
+                return False
+            if not _TECH_TITLE_RE.search(job.title) and not (server_searched and self.search_description):
                 return False
         if job.location and not re.fullmatch(r"\d+\s+locations?", job.location.strip(), re.IGNORECASE):
             if self.locations and not location_matches(job, self.locations):
@@ -504,7 +533,8 @@ class SearchQuery:
         and 'Skip if JD mentions'). Keywords are not re-checked: changing them needs a new search.
         """
         return (self.basic_reject_reason(job, check_keywords=False) or self.detail_reject_reason(job, live=True)
-                or ("match" if self.match_rejected(job) else None))
+                or ("match" if self.match_rejected(job) else None)
+                or ("off_target" if self.off_target(job) else None))
 
     def reject_reason(self, job: Job) -> str | None:
         """Why a job is filtered out (a key of REJECT_LABELS), or None when it is accepted."""
@@ -518,6 +548,11 @@ class SearchQuery:
     def match_rejected(self, job: Job) -> bool:
         """Below the minimum resume match (jobs without a score are kept)."""
         return bool(self.min_match) and job.match is not None and job.match < self.min_match
+
+    def off_target(self, job: Job) -> bool:
+        """The keyword is only in the JD, and most skills the JD asks for are not on the resume."""
+        return (self.skip_off_target and bool(self.keywords) and not job.title_hit
+                and job.match is not None and job.match < OFF_TARGET_MATCH)
 
     def accepts(self, job: Job) -> bool:
         return self.reject_reason(job) is None
@@ -554,6 +589,7 @@ REJECT_LABELS = {
     "no_company": "named no company",
     "free_email": "came from recruiters using gmail / yahoo / outlook addresses",
     "contacted": "were from recruiters you already emailed",
+    "off_target": "only mention your keyword and mostly ask for skills not on your resume",
     "match": "were below your minimum resume match",
     "seen": "were already found by an earlier search (never shown twice)",
 }

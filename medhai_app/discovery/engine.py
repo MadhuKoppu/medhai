@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from medhai_app.discovery import boards as board_sources
-from medhai_app.discovery import search_apis
+from medhai_app.discovery import companies, search_apis
 from medhai_app.discovery.companies import (
     ATS_LABELS,
     Board,
@@ -19,17 +19,28 @@ from medhai_app.discovery.companies import (
     fetch_board,
     parse_board_spec,
 )
-from medhai_app.discovery.directory import DIRECTORY, directory_boards
+from medhai_app.discovery.directory import DIRECTORY, directory_board, directory_boards
 from medhai_app.discovery.eligibility import analyze_job
-from medhai_app.discovery.quality import assess_job
-from medhai_app.discovery.filters import REJECT_LABELS, SearchQuery, classify_job_type
-from medhai_app.discovery.http import Cancelled
+from medhai_app.discovery.quality import FLAG_SPAM, assess_job
+from medhai_app.discovery.filters import (
+    ANY,
+    LEVEL_MANAGER,
+    MIN_SHARED_SKILLS,
+    REJECT_LABELS,
+    STRONG_MATCH,
+    SearchQuery,
+    classify_job_type,
+    is_builder_title,
+    wants_us_only,
+)
+from medhai_app.discovery.http import Cancelled, close_idle, reset_limits
 from medhai_app.discovery.inbox import fetch_inbox_jobs
-from medhai_app.discovery.links import LINK_AGGREGATOR, LINK_BOARD, LINK_DIRECT, classify_url
-from medhai_app.discovery.models import Job
+from medhai_app.discovery.links import LINK_AGGREGATOR, LINK_BOARD, LINK_DIRECT, classify_name, classify_url, company_key
+from medhai_app.discovery.models import Job, norm_text
 from medhai_app.discovery.skills import extract_skills, score_against_resume
 from medhai_app.discovery.store import DiscoveryStore
-from medhai_app.textutil import extract_emails_regex
+from medhai_app.resume import detect_resume_true_years
+from medhai_app.textutil import extract_emails_regex, is_recruiter_address
 
 # Source ids used in settings and the UI.
 SOURCE_COMPANIES = "companies"
@@ -61,14 +72,9 @@ SOURCE_LABELS = {
 DEFAULT_SOURCES = [SOURCE_DIRECTORY, *BOARD_SOURCES]
 DIRECTORY_GROUP = "Top employers"
 MAX_WORKERS = 24
+SEARCH_SECONDS = 240  # then show what was found; employers not reached go first next time
+NOT_REACHED = "Not reached in time: searched first next time."
 _ATS_SOURCES = set(ATS_LABELS.values())
-
-# Addresses in JDs that are not a recruiter you can email about the role.
-_NON_CONTACT = re.compile(
-    r"(noreply|no-reply|donotreply|privacy|gdpr|accommodation|accessibility|legal|security|abuse|"
-    r"unsubscribe|support@|help@|press@|media@|investor|example\.(com|org)|sentry|wixpress)",
-    re.IGNORECASE,
-)
 
 
 @dataclass
@@ -99,7 +105,7 @@ class SourceReport:
     error: str = ""
     seconds: float = 0.0
     group: str = ""  # set for the built-in employers, which are summarised as one line
-
+    note: str = ""  # why a ticked source was not searched (not an error)
 
 
 @dataclass
@@ -112,7 +118,7 @@ class DiscoveryResult:
 
 
 def pick_contact(emails: list[str]) -> str:
-    usable = [e for e in emails if not _NON_CONTACT.search(e)]
+    usable = [e for e in emails if is_recruiter_address(e)]
     if not usable:
         return ""
     preferred = [e for e in usable if re.search(r"recruit|talent|hiring|hr@|jobs@|careers@|staffing|resume", e, re.I)]
@@ -132,6 +138,10 @@ def resolve_boards(
             continue
         if isinstance(spec, Board):
             found.append(spec)
+            continue
+        known = directory_board(spec)
+        if known is not None:  # "Capital One": on Workday, which can't be guessed from a name
+            found.append(known)
             continue
         cached = store.boards.get(spec.lower())
         if cached is not None:
@@ -156,6 +166,24 @@ def resolve_boards(
     return unique, unresolved
 
 
+class _StopAfter(threading.Event):
+    """Set when the user presses Stop or the time for one search is up."""
+
+    def __init__(self, cancel: threading.Event | None, seconds: float):
+        super().__init__()
+        self._cancel = cancel
+        self._end = time.monotonic() + seconds
+
+    def is_set(self) -> bool:
+        return super().is_set() or time.monotonic() >= self._end or (self._cancel is not None and self._cancel.is_set())
+
+    def wait(self, timeout: float | None = None) -> bool:
+        until = self._end if timeout is None else min(self._end, time.monotonic() + timeout)
+        while not self.is_set() and (left := until - time.monotonic()) > 0:
+            super().wait(min(left, 0.25))
+        return self.is_set()
+
+
 def run_discovery(
     query: SearchQuery,
     settings: SourceSettings,
@@ -175,6 +203,11 @@ def run_discovery(
         query.seen_keys = frozenset(k for k in store.seen if k.startswith("k:"))
         query.seen_skips.clear()
 
+    companies.workday_us_facets = store.us_facets
+    reset_limits()
+
+    user_cancel, cancel = cancel, _StopAfter(cancel, SEARCH_SECONDS)
+    last: list[tuple[str, Callable[[], list[Job]]]] = []
     groups: dict[str, str] = {}
     own_boards: set[tuple[str, str]] = set()
     if SOURCE_COMPANIES in settings.enabled and settings.companies:
@@ -188,17 +221,26 @@ def run_discovery(
             own_boards.add((b.ats, b.slug.lower()))
             tasks.append((b.label, lambda b=b: fetch_board(b, query, cancel)))
     if SOURCE_DIRECTORY in settings.enabled:
-        # Lever and Ashby feeds include every description and take longest: start them first.
-        for b in sorted(directory_boards(), key=lambda b: b.ats not in ("ashby", "lever")):
+        # Workday sites share one request limit, so they take longest: every other source goes
+        # first, then the Workday employers that have waited longest since their last search.
+        for b in sorted(directory_boards(), key=lambda b: store.searched.get(f"{b.name} ({ATS_LABELS[b.ats]})", "")):
             if (b.ats, b.slug.lower()) in own_boards:
                 continue
             label = f"{b.name} ({ATS_LABELS[b.ats]})"
             groups[label] = DIRECTORY_GROUP
-            tasks.append((label, lambda b=b: fetch_board(b, query, cancel)))
+            (last if b.ats == "workday" else tasks).append((label, lambda b=b: fetch_board(b, query, cancel)))
     for sid, (label, fn) in BOARD_SOURCES.items():
-        if sid in settings.enabled:
+        if sid == "arbeitnow" and sid in settings.enabled and wants_us_only(query.locations):
+            reports.append(SourceReport(label, note="Skipped: it lists jobs in Europe and you search the US."))
+        elif sid in settings.enabled:
             tasks.append((label, lambda fn=fn: fn(query, cancel)))
-    if "jooble" in settings.enabled:
+    # Every link these two return is a redirect to a sign-up site, so with that filter on the
+    # search would fetch a few hundred postings and throw all of them away.
+    relisters = {"jooble", "adzuna"} & settings.enabled if query.skip_aggregator else set()
+    for sid in sorted(relisters):
+        reports.append(SourceReport(SOURCE_LABELS[sid], note="Skipped: it only links to sign-up sites. To search it "
+                                    "anyway, untick 'Skip sign-up / lead-gen sites'."))
+    if "jooble" in settings.enabled - relisters:
         if settings.jooble_key:
             tasks.append(("Jooble", lambda: search_apis.jooble(query, settings.jooble_key, settings.adzuna_country, cancel)))
         else:
@@ -209,7 +251,7 @@ def run_discovery(
                 query, settings.serpapi_key, settings.adzuna_country, cancel)))
         else:
             reports.append(SourceReport("Google Jobs (SerpApi)", error="Add your SerpApi key under AI & Settings."))
-    if "adzuna" in settings.enabled:
+    if "adzuna" in settings.enabled - relisters:
         if settings.adzuna_app_id and settings.adzuna_app_key:
             tasks.append(("Adzuna", lambda: search_apis.adzuna(
                 query, settings.adzuna_app_id, settings.adzuna_app_key, settings.adzuna_country, cancel)))
@@ -234,6 +276,7 @@ def run_discovery(
                 addr, pw, smtp_host=settings.smtp_host, days=settings.inbox_days, max_messages=settings.inbox_max,
                 own_addresses=own, cancel=cancel, allow_insecure_tls=settings.allow_insecure_tls)))
 
+    tasks += last
     raw: list[Job] = []
     cancelled = False
     total = len(tasks)
@@ -254,9 +297,14 @@ def run_discovery(
                     for j in jobs:
                         j.origin = label
                     raw.extend(jobs)
+                    if rep.group:
+                        store.searched[label] = datetime.now(timezone.utc).isoformat()
                 except Cancelled:
-                    cancelled = True
-                    rep.error = "Stopped"
+                    if user_cancel is not None and user_cancel.is_set():
+                        cancelled = True
+                        rep.error = "Stopped"
+                    else:
+                        rep.note = NOT_REACHED
                 except Exception as exc:  # one failing source must never stop the others
                     rep.error = str(exc) or exc.__class__.__name__
                     rep.seconds = time.perf_counter() - started
@@ -264,11 +312,12 @@ def run_discovery(
                 done += 1
                 on_task_done(done, total)
                 progress(f"Searching… {done}/{total} sources done · {len(raw)} postings fetched")
-                if cancel is not None and cancel.is_set():
+                if user_cancel is not None and user_cancel.is_set():
                     cancelled = True
                     break
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
+            close_idle()
 
     funnel: dict[str, int] = {}
     if query.seen_skips:
@@ -300,6 +349,8 @@ def postprocess(
     """Enrich, filter, de-duplicate, score and flag jobs. `funnel` receives why postings were dropped."""
     funnel = funnel if funnel is not None else {}
     resume_skills = extract_skills(resume_text)
+    resume_years = _resume_years(resume_text)
+    city_counts = _mass_posted(raw)
     accepted: dict[str, Job] = {}
     by_uid: set[str] = set()
     for job in raw:
@@ -317,9 +368,14 @@ def postprocess(
         if not job.link_kind:
             job.link_kind = _link_kind(job)
         reason = query.basic_reject_reason(job)
+        if reason == "keyword_weak" and _strong_fit(job, resume_skills):
+            reason = query.basic_reject_reason(job, check_keywords=False)
         if not reason:
             analyze_job(job)  # sponsorship, citizenship, clearance, work mode, level, years, pay
             assess_job(job, query.blocked, store.seen.get(f"k:{job.dedup_key}"))  # spam, scams, ghost jobs
+            cities = city_counts.get(_opening_key(job), 0)
+            if cities >= MASS_POST_CITIES and job.link_kind != LINK_DIRECT and not job.contact:
+                job.quality_flags.setdefault(FLAG_SPAM, f"the same job is posted in {cities} cities")
             reason = query.detail_reject_reason(job)
         if reason:
             funnel[reason] = funnel.get(reason, 0) + 1
@@ -331,6 +387,13 @@ def postprocess(
         if prev is None or _richness(job) > _richness(prev):
             accepted[key] = job
 
+    # The employer's own posting also shows up on boards, often with the place written differently.
+    own = {_opening_key(j) for j in accepted.values() if j.source in _ATS_SOURCES}
+    copies = [k for k, j in accepted.items() if j.source not in _ATS_SOURCES and not j.contact and _opening_key(j) in own]
+    for k in copies:
+        del accepted[k]
+        funnel["duplicates"] = funnel.get("duplicates", 0) + 1
+
     jobs = []
     for job in accepted.values():
         job.match, job.matched_skills, job.missing_skills = score_against_resume(
@@ -341,11 +404,14 @@ def postprocess(
         if query.match_rejected(job):
             funnel["match"] = funnel.get("match", 0) + 1
             continue
+        job.title_hit = query.title_match(job)
+        if query.off_target(job):
+            funnel["off_target"] = funnel.get("off_target", 0) + 1
+            continue
         job.is_new = not store.was_seen(job)
         if query.only_new and not job.is_new:
             funnel["seen"] = funnel.get("seen", 0) + 1
             continue
-        job.title_hit = query.title_match(job)
         job.keyword_hits = query.keyword_hits(job)
         job.dismissed = job.uid in store.dismissed
         job.applied = bool(
@@ -354,14 +420,79 @@ def postprocess(
             or (job.apply_url and job.apply_url in applied_urls)
             or (job.contact and job.contact.lower() in applied_emails)
         )
-        job.relevance = relevance_score(job, bool(query.keywords), bool(resume_skills))
+        job.relevance = relevance_score(
+            job, bool(query.keywords), bool(resume_skills), resume_years=resume_years, any_level=query.level == ANY)
         jobs.append(job)
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
     jobs.sort(key=lambda j: (j.relevance, j.posted or epoch), reverse=True)
     return jobs
 
 
-def relevance_score(job: Job, has_keywords: bool = True, has_resume: bool = True) -> int:
+MASS_POST_CITIES = 4  # one staffing "job" listed in this many cities is resume collection, not an opening
+
+
+def _opening_key(job: Job) -> str:
+    """Company + title without the place: the same opening on any site."""
+    company = company_key(job.company) or norm_text(job.company)
+    title = norm_text(re.sub(r"\([^)]*\)", " ", job.title or "")) or norm_text(job.title)
+    return f"{company}|{title}" if company and title else f"?{job.uid}"
+
+
+def _mass_posted(raw: list[Job]) -> dict[str, int]:
+    """How many different cities each opening is listed in (employers' own sites excluded)."""
+    cities: dict[str, set[str]] = {}
+    for j in raw:
+        if j.source not in _ATS_SOURCES and j.location and not j.remote:
+            cities.setdefault(_opening_key(j), set()).add(norm_text(j.location.split(",")[0]))
+    return {k: len(v) for k, v in cities.items()}
+
+
+def _resume_years(resume_text: str) -> float | None:
+    years = detect_resume_true_years(resume_text or "")
+    try:
+        return float(years.rstrip("+")) if years else None
+    except ValueError:
+        return None
+
+
+def _strong_fit(job: Job, resume_skills: set[str]) -> bool:
+    """A developer role whose JD names the keyword once but otherwise fits the resume well."""
+    if job.is_snippet or not is_builder_title(job.title):
+        return False
+    match, shared, _missing = score_against_resume(f"{job.title}\n{job.description}", resume_skills)
+    return match is not None and match >= STRONG_MATCH and len(shared) >= MIN_SHARED_SKILLS
+
+
+def refresh_saved(jobs: list[Job]) -> None:
+    """Fill in where each apply link goes for results saved before that was recorded, so the
+    'sign-up sites' filter applies to them too."""
+    for job in jobs:
+        if not job.link_kind:
+            job.link_kind = _link_kind(job)
+
+
+def carry_over(previous: list[Job], fresh: list[Job], query: SearchQuery) -> list[Job]:
+    """
+    Jobs from the last list to keep under the new ones. With 'Never show a job twice' a search only
+    returns new openings; without this, every search would erase the ones you hadn't got to yet.
+    """
+    uids = {j.uid for j in fresh}
+    keys = {j.dedup_key for j in fresh}
+    kept = []
+    for job in previous:
+        if job.uid in uids or job.dedup_key in keys or job.applied or job.dismissed or query.too_old(job):
+            continue
+        if query.keywords and not job.title_hit and not job.keyword_hits:
+            continue
+        if query.keywords and query.keyword_reject(job) == "keywords":  # the keywords changed since
+            continue
+        job.is_new = False
+        kept.append(job)
+    return kept
+
+
+def relevance_score(job: Job, has_keywords: bool = True, has_resume: bool = True, *,
+                    resume_years: float | None = None, any_level: bool = False) -> int:
     """
     0-100 ranking that works for any search: how central your keywords are, how well the full JD
     matches your resume, whether there is a real JD to act on, how fresh it is and whether you can
@@ -384,9 +515,16 @@ def relevance_score(job: Job, has_keywords: bool = True, has_resume: bool = True
         score += max(0.0, 10 - 2 * age)  # up to 10: today's postings get the most replies
     if job.contact:
         score += 5
-    score += {LINK_DIRECT: 6, LINK_BOARD: 2, LINK_AGGREGATOR: -15}.get(job.link_kind, 0)
+    score += {LINK_DIRECT: 12, LINK_BOARD: 2, LINK_AGGREGATOR: -15}.get(job.link_kind, 0)
     if job.quality_flags:
         score -= 10
+    if resume_years and job.years_min is not None and job.years_min >= resume_years + 3:
+        score -= 8  # asks for clearly more experience than the resume shows
+    if any_level and job.seniority == LEVEL_MANAGER:
+        score -= 8  # managing people, not the hands-on job the keywords describe
+    if has_keywords and not job.title_hit and has_resume:
+        # "C++ Developer", "Engineer (Go)": the title names another skill you don't have.
+        score -= 12 if extract_skills(job.title) & set(job.missing_skills) else 0
     return max(0, min(100, round(score)))
 
 
@@ -403,6 +541,10 @@ def _link_kind(job: Job) -> str:
     kind = classify_url(job.apply_url or job.url, job.company)
     if not kind and job.source in _BOARD_SOURCE_NAMES:
         kind = LINK_BOARD
+    if kind != LINK_DIRECT and "·" in job.source:
+        # "Google Jobs · Talents by Vaia": re-listers also post under addresses nobody knows.
+        named = classify_name(job.source.split("·", 1)[1])
+        kind = named if named == LINK_AGGREGATOR else kind or named
     return kind
 
 
@@ -413,7 +555,7 @@ def _richness(job: Job) -> tuple:
 
 
 __all__ = [
-    "ATS_LABELS", "BOARD_SOURCES", "DEFAULT_SOURCES", "DIRECTORY_GROUP", "KEY_SOURCES", "REJECT_LABELS",
+    "ATS_LABELS", "BOARD_SOURCES", "DEFAULT_SOURCES", "DIRECTORY_GROUP", "KEY_SOURCES", "NOT_REACHED", "REJECT_LABELS",
     "SOURCE_COMPANIES", "SOURCE_DIRECTORY", "SOURCE_INBOX", "SOURCE_LABELS",
-    "DiscoveryResult", "SourceReport", "SourceSettings", "pick_contact", "postprocess", "run_discovery",
+    "DiscoveryResult", "SourceReport", "SourceSettings", "carry_over", "pick_contact", "postprocess", "refresh_saved", "run_discovery",
 ]

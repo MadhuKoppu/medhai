@@ -7,8 +7,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import threading
 from pathlib import Path
 
+from medhai_app.files import write_safely
 from medhai_app.linkedin import (
     DEFAULT_COMMENT_SIGNOFF,
     DEFAULT_COMMENT_SIGNOFF_SHORT,
@@ -28,6 +31,7 @@ except NameError:
     SCRIPT_DIR = INITIAL_CWD
 
 CONFIG_PATH = Path.home() / ".medhai_config.json"
+_SAVE_LOCK = threading.Lock()
 LEGACY_CONFIG_PATH = Path.home() / ".jd_mailer_config.json"
 PRIMARY_HISTORY_CSV_PATH = SCRIPT_DIR / "sent_applications.csv"
 BACKUP_HISTORY_CSV_PATH = Path.home() / ".medhai_sent_applications.csv"
@@ -205,6 +209,7 @@ DEFAULT_CONFIG = {
     "linkedin_comment_signoff": DEFAULT_COMMENT_SIGNOFF,  # when the post has an email for the resume
     "linkedin_comment_signoff_short": DEFAULT_COMMENT_SIGNOFF_SHORT,  # when it doesn't
     "prompt_version": 5,
+    "claude_default_applied": True,
     # Workflow Toggles
     "dry_run": False,
     "review_before_send": False,
@@ -247,6 +252,7 @@ DEFAULT_CONFIG = {
     "discovery_skip_no_company": True,
     "discovery_skip_free_email": True,
     "discovery_skip_aggregator": True,
+    "discovery_skip_off_target": True,
     "discovery_skip_contacted": False,
     "discovery_blocked": "",
     "discovery_view": "all",
@@ -323,12 +329,15 @@ def load_config() -> dict:
                 if config.get("gemini_model") == "gemini-2.5-flash":
                     config["gemini_model"] = "gemini-3.8-flash"
                     config["provider_models"]["Google Gemini"] = "gemini-3.8-flash"
-                # Prefer Claude for existing users who already configured an Anthropic key.
+                # Prefer Claude for existing users who already configured an Anthropic key. Only once:
+                # repeating it on every start would undo choosing Gemini in Settings.
                 if (
-                    saved.get("ai_provider") == "Google Gemini"
+                    not saved.get("claude_default_applied")
+                    and saved.get("ai_provider") == "Google Gemini"
                     and config["provider_api_keys"].get("Anthropic (Claude)")
                 ):
                     config["ai_provider"] = "Anthropic (Claude)"
+                config["claude_default_applied"] = True
                 if str(config["provider_models"].get("Anthropic (Claude)", "")).startswith("claude-3"):
                     config["provider_models"]["Anthropic (Claude)"] = "claude-sonnet-4-5"
                 if "discovery_hide_no_jd" not in saved:
@@ -356,8 +365,15 @@ def load_config() -> dict:
                     config["resume_tailor_instructions"] = DEFAULT_RESUME_TAILOR_INSTRUCTION
                     config["prompt_version"] = 5
                     save_config(config)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Unreadable settings: keep the file, because the next save would replace every key,
+            # password and signature in it with the defaults.
+            backup = source_path.with_name(source_path.name + ".broken")
+            try:
+                shutil.copy2(source_path, backup)
+                print(f"Warning: could not read {source_path} ({exc}). A copy was kept at {backup}.")
+            except OSError:
+                pass
     # Copy settings from older releases to the MedhAI path without deleting the original.
     if source_path == LEGACY_CONFIG_PATH and not CONFIG_PATH.exists():
         save_config(config)
@@ -367,7 +383,7 @@ def load_config() -> dict:
 def save_config(config: dict) -> None:
     """Save configuration to disk."""
     try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2)
+        with _SAVE_LOCK:
+            write_safely(CONFIG_PATH, json.dumps(config, indent=2))
     except Exception as exc:
         print(f"Warning: Could not save config: {exc}")

@@ -15,8 +15,13 @@ from medhai_app.config import (
     PRIMARY_HISTORY_CSV_PATH,
     load_config,
 )
+from medhai_app.files import write_safely
 
 # ================= Multi-Path Local CSV History Discovery & Sync =================
+
+# The default limit (128 KB per cell) stops reading the file at the first very long JD, and the
+# rows after it would then be dropped when the merged history is written back.
+csv.field_size_limit(10_000_000)
 
 CSV_HEADERS = [
     "timestamp",
@@ -249,11 +254,12 @@ def _write_all_history_to_targets(rows: list[dict], config: dict | None = None) 
                 continue
             seen.add(norm)
             t_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(t_path, "w", encoding="utf-8-sig", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
-                writer.writeheader()
-                for r in rows:
-                    writer.writerow({k: r.get(k, "") for k in CSV_HEADERS})
+            out = io.StringIO(newline="")
+            writer = csv.DictWriter(out, fieldnames=CSV_HEADERS)
+            writer.writeheader()
+            for r in rows:
+                writer.writerow({k: r.get(k, "") for k in CSV_HEADERS})
+            write_safely(t_path, out.getvalue(), encoding="utf-8-sig", newline="")
         except Exception:
             pass
 

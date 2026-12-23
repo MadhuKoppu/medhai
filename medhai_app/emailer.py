@@ -78,7 +78,7 @@ def convert_plain_email_to_rich_html(plain_body: str) -> str:
                 html_parts.append('<ul style="margin: 0 0 12px 20px; padding: 0;">')
                 in_list = True
             bullet_content = stripped[2:].strip()
-            if ":" in bullet_content:
+            if re.match(r"[^:]{1,60}:\s", bullet_content):  # a label, not the ':' of a link or a time
                 head, rest = bullet_content.split(":", 1)
                 li_html = f"<b>{html.escape(head.strip())}:</b>{html.escape(rest)}"
             else:
@@ -150,7 +150,6 @@ def _connect_and_authenticate_single_port(
       -> `smtp.ehlo()` -> `smtp.login()`.
     """
     smtp = None
-    stage = "opening connection"
     connection_type = "SSL" if port == 465 else "STARTTLS"
     try:
         context = (
@@ -159,7 +158,6 @@ def _connect_and_authenticate_single_port(
             else ssl._create_unverified_context()
         )
         if port == 465:
-            stage = "opening TLS connection (Port 465 SSL)"
             smtp = smtplib.SMTP_SSL(
                 smtp_host,
                 port,
@@ -167,26 +165,21 @@ def _connect_and_authenticate_single_port(
                 context=context,
             )
         else:
-            stage = "opening SMTP connection (Port 587 STARTTLS)"
             smtp = smtplib.SMTP(
                 smtp_host,
                 port,
                 timeout=SMTP_TIMEOUT_SECONDS,
             )
-            stage = "EHLO before STARTTLS"
             code, message = smtp.ehlo()
             if code != 250:
                 raise smtplib.SMTPHeloError(code, message)
 
-            stage = "STARTTLS"
             smtp.starttls(context=context)
 
-        stage = "EHLO over TLS"
         code, message = smtp.ehlo()
         if code != 250:
             raise smtplib.SMTPHeloError(code, message)
 
-        stage = "authentication"
         smtp.login(sender_email, password)
         if log_fn:
             log_fn(
@@ -426,7 +419,8 @@ def send_email_with_attachment(
     msg = EmailMessage()
     msg["From"] = clean_sender
     msg["To"] = clean_recipient
-    msg["Subject"] = clean_email_body_no_asterisks(subject)
+    # A line break in a header is refused by the mail library, which would fail the whole send.
+    msg["Subject"] = " ".join(clean_email_body_no_asterisks(subject).split())
     domain_part = (
         clean_sender.split("@")[-1].strip() if "@" in clean_sender else "gmail.com"
     )

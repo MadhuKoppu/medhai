@@ -48,6 +48,14 @@ _SCAM = re.compile(
     r"[^.\n]{0,60}\b(earn|\$\s?\d|immediate(ly)?\s+start)",
     re.IGNORECASE,
 )
+# Training shops advertise courses as jobs ("we've helped thousands of candidates land jobs at Google").
+_TRAINING_AD = re.compile(
+    r"\bhelped\s+(thousands|hundreds|\d[\d,]*\+?)\s+(of\s+)?(candidates|job\s*seekers|graduates|students)\b[^.\n]{0,60}"
+    r"\b(land|get|find|secure)\b|\bjob\s+placement\s+(program|assistance|guarantee)|"
+    r"\btraining\s+(and|&|\+|with)\s+(job\s+)?placement\b|\bplacement\s+(and|&)\s+training\b|"
+    r"\bmarket\s+your\s+(resume|profile)\s+to\b|\bjob\s+offers\s+of\s+\$\s?\d|\bopt\s*/?\s*cpt\s+training\b",
+    re.IGNORECASE,
+)
 # Staffing "hotlists" and bench-sales mail advertise consultants: they are not jobs.
 _SPAM = re.compile(
     r"\bhot\s?list\b|\bbench\s+(sales|consultants?|list|resources)\b|\b(our|my)\s+(available|bench)\s+consultants?\b|"
@@ -71,7 +79,8 @@ _GHOST_BODY = re.compile(
     r"needs|hiring)|ongoing\s+basis|continuous(ly)?\s+(open|posted))|"
     r"\bno\s+(current|immediate)\s+(opening|vacanc(y|ies))\b|\bnot\s+(a|an)\s+(current|active)\s+(opening|vacancy)\b|"
     r"\bwe\s+are\s+(building|growing)\s+(a|our)\s+(talent\s+)?(pipeline|pool|bench)\b|"
-    r"\b(applications|resumes)\s+will\s+be\s+(kept|held|retained)\s+on\s+file\b",
+    r"\b(applications|resumes)\s+will\s+be\s+(kept|held|retained)\s+on\s+file\b|"
+    r"\b(until|till|during|due\s+to|because\s+of)\s+(the\s+)?(covid|pandemic)",  # an ad copied from 2020-2021
     re.IGNORECASE,
 )
 _SCAM_WORDS = ("telegram", "whatsapp", "whats app", "signal", "hangout", "wickr", "kik", " fee", "purchase", "buy ",
@@ -80,7 +89,7 @@ _SCAM_WORDS = ("telegram", "whatsapp", "whats app", "signal", "hangout", "wickr"
 _SPAM_WORDS = ("hotlist", "hot list", "bench", "consultant", "unsubscribe", "submit your resume",
                "send your resume", "pay rate", "vendor")
 _GHOST_WORDS = ("evergreen", "pipeline", "future", "ongoing", "continuous", "no current", "no immediate",
-                "not a current", "not an active", "on file", "talent pool", "talent bench")
+                "not a current", "not an active", "on file", "talent pool", "talent bench", "covid", "pandemic")
 _SHOUTY = re.compile(r"!{2,}|\${3,}|\b(urgent|immediate|asap)\b[^a-z]{0,3}!+", re.IGNORECASE)
 _NO_COMPANY = {"", "confidential", "company", "n/a", "na", "none", "hiring company", "stealth", "stealth startup",
                "private", "undisclosed", "anonymous", "employer", "our client", "client", "confidential company",
@@ -151,6 +160,11 @@ def assess_job(job: Job, blocked: list[str] | None = None, first_seen: str | Non
         flags[FLAG_SPAM] = ev
     elif _SHOUTY.search(title):
         flags[FLAG_SPAM] = f"title: {title}"
+    elif job.link_kind != "direct" and ("placement" in low or "helped" in low or "offers of" in low or "training" in low
+                                        or "market your" in low):
+        ev = _hit(_TRAINING_AD, f"{title}\n{head}")
+        if ev:
+            flags[FLAG_SPAM] = f"advertises training, not a job: {ev}"
     ev = _hit(_GHOST_TITLE, title)
     if ev:
         flags[FLAG_GHOST] = f"title: {title}"

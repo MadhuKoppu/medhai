@@ -66,7 +66,7 @@ MedhAI uses a modern dark interface with sidebar navigation (switch pages with *
 
 ## 🔥 Key features
 
-- **Job discovery:** Search 270+ built-in employers (Capital One, Wells Fargo, Bank of America, NVIDIA, Salesforce, Stripe and more) and any other company's career page (Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Recruitee, Workday), job boards (Hacker News "Who is hiring", We Work Remotely, Remotive, Remote OK, Himalayas, Jobicy, Working Nomads, Arbeitnow), job-search APIs (Jooble, Google Jobs via SerpApi, JSearch, Adzuna, USAJobs) and recruiter JD emails in your inbox. Results are de-duplicated, ranked by skill match against your resume, and flagged as new or already applied.
+- **Job discovery:** Search 340+ built-in careers sites (JPMorgan Chase, Capital One, Citi, Walmart, Amazon, Visa, NVIDIA, Stripe and more) and any other company's career page (Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Recruitee, Workday), job boards (Hacker News "Who is hiring", We Work Remotely, Remotive, Remote OK, Himalayas, Jobicy, Working Nomads, Arbeitnow), job-search APIs (Jooble, Google Jobs via SerpApi, JSearch, Adzuna, USAJobs) and recruiter JD emails in your inbox. Results are de-duplicated, ranked by skill match against your resume, and flagged as new or already applied.
 - **Strict JD checks:** Every job description is read for visa sponsorship ("unable to sponsor", "No H1B/OPT"), US citizen or green-card-only requirements ("USC/GC") and security clearance (TS/SCI, polygraph, Secret, Public Trust), quoting the sentence behind each flag. You can also filter by work mode, experience level, years asked, pay, resume match and must-have or excluded JD terms. A job is never shown twice, and an Excel export separates jobs to email from jobs to apply to on the employer's site.
 - **Work authorization and spam rules:** Set your status (H1B, OPT, H4-EAD, green card…) to drop every JD that rules it out, including accepted-visa lists such as "Visa: USC, GC, H4 EAD" and "visa independent only". You can also drop W2-only jobs or keep only E-Verify employers. Scams, vendor hotlists, ghost or evergreen postings, reposted old openings, unnamed companies and free-mail recruiters are skipped by default, and a block list hides any company or domain for good. Changing a filter updates the list instantly, with no new search.
 - **Multi-provider AI:** Provider adapters for Google Gemini, OpenAI, Anthropic, Groq, DeepSeek, xAI, OpenRouter, Mistral, Perplexity, Cohere, Ollama, and custom OpenAI-compatible APIs. Availability of specific models depends on the provider and your account.
@@ -198,20 +198,20 @@ The **Job Discovery** page (Ctrl+4) finds openings so you don't have to paste ev
 
 | Source | What it covers | Key needed | Recruiter email in results? |
 |---|---|---|---|
-| **Top employers** (built in) | 270+ employers checked against their live careers feeds: 84 large enterprises on Workday (banks, insurers, healthcare, defense, retail, telecom) plus tech companies on Greenhouse, Ashby, Lever and SmartRecruiters. **View list** shows them all | No | No: you apply through the posting |
-| **Your companies** | Any other company that uses Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Recruitee or Workday | No | No: you apply through the posting |
+| **Top employers** (built in) | 340+ careers sites read from their live feeds: large enterprises on Workday, Oracle Cloud and Amazon Jobs (banks, insurers, healthcare, defense, retail, telecom) plus tech companies on Greenhouse, Ashby, Lever and SmartRecruiters. **View list** shows them all | No | No: you apply through the posting |
+| **Your companies** | Any other company that uses Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Recruitee, Workday or Oracle Cloud | No | No: you apply through the posting |
 | **Hacker News "Who is hiring"** | The monthly thread where companies post roles themselves, via the public HN API | No | **Often** |
 | **We Work Remotely, Remotive, Remote OK, Himalayas, Jobicy, Working Nomads, Arbeitnow** | Public job boards and feeds, mostly remote roles (Arbeitnow is mainly Europe) | No | Rarely |
-| **Jooble** | Aggregates thousands of US job sites and staffing agencies, including many contract/C2C roles (snippets) | Free [API key](https://jooble.org/api/about) | Sometimes |
+| **Jooble** | Re-lists US job sites and staffing agencies, including contract/C2C roles (snippets). Its links go through sign-up sites, so it is skipped while **Skip sign-up / lead-gen sites** is on | Free [API key](https://jooble.org/api/about) | Sometimes |
 | **Google Jobs (SerpApi)** | Google's job search: LinkedIn, Indeed, ZipRecruiter, Dice and company sites | [SerpApi key](https://serpapi.com/google-jobs-api) (free plan has a monthly quota) | Sometimes |
-| **Adzuna** | Aggregates many job sites in 19 countries (short description snippets) | Free [app ID and key](https://developer.adzuna.com/) | Rarely |
+| **Adzuna** | Re-lists job sites in 19 countries (snippets). Also skipped while **Skip sign-up / lead-gen sites** is on | Free [app ID and key](https://developer.adzuna.com/) | Rarely |
 | **JSearch** | Google for Jobs, which includes LinkedIn, Indeed, Glassdoor and company-site listings | Free tier on [RapidAPI](https://rapidapi.com/letscrape-6bRBa3QguO5/api/jsearch) | Sometimes |
 | **USAJobs** | US federal government jobs | Free [API key](https://developer.usajobs.gov/) | No |
 | **Recruiter emails (inbox)** | JDs that recruiters emailed to your sender accounts (the usual C2C workflow) | No: uses your existing app password over IMAP | **Yes**: the sender or Reply-To address |
 
 LinkedIn, Indeed and Dice are **not** scraped, because their terms forbid it. SerpApi and JSearch reach their listings legitimately through Google Jobs.
 
-**Where C2C roles come from:** employers' own careers sites list mostly full-time roles. Contract and C2C roles are posted by staffing firms, so for those turn on **Scan my inbox** and add a free **Jooble** or **SerpApi** key.
+**Where C2C roles come from:** employers' own careers sites list mostly full-time roles. Contract and C2C roles are posted by staffing firms, so for those turn on **Scan my inbox** and add a **SerpApi** key. **Jooble** has some too, but only with the sign-up filter off.
 
 ### How to use it
 
@@ -256,15 +256,16 @@ LinkedIn, Indeed and Dice are **not** scraped, because their terms forbid it. Se
 
      The **Block list** hides a company name, an email domain or one address for good, and **Block** in the job details adds the selected job's company to it. The job details show which flag a job has and the words behind it.
    - **Filters apply instantly:** changing any criterion (posted within, location, visa rules, spam options, block list…) re-filters the results on screen at once, including results saved from an earlier session, with no new search. Only *keywords* and *sources* need **Find jobs**, because they change what is fetched.
-   - **Never show a job twice** (on by default): each search shows only jobs no earlier search found. A job counts as found if it has the same job ID, or the same company, title and city on any source, so reposts and other boards' copies are skipped too. Already-found jobs aren't downloaded again, which leaves more of each employer's download budget for new ones. **Forget found jobs** starts over.
-2. **Top employers** is on by default and needs no setup. **Your companies:** add any other employer, one per line, either a **name** (MedhAI detects which system it uses) or its **careers-page URL**. **Check companies** confirms each one before you search. Workday sites always need the URL. For example:
+   - **Skip jobs that only mention my keyword** (on by default) drops roles that name the keyword once in passing and share few skills with your resume.
+   - **Never show a job twice** (on by default): each search adds only jobs no earlier search found. Jobs you haven't applied to or dismissed stay listed under the new ones until they are older than *Posted within*. A job counts as found if it has the same job ID, or the same company, title and city on any source, so reposts and other boards' copies are skipped too. Already-found jobs aren't downloaded again, which leaves more of each employer's download budget for new ones. **Forget found jobs** starts over.
+2. **Top employers** is on by default and needs no setup. **Your companies:** add any other employer, one per line, either a **name** (MedhAI detects which system it uses) or its **careers-page URL**. **Check companies** confirms each one before you search. Workday and Oracle sites need the URL unless they are built in. For example:
    ```text
    Stripe
    https://jobs.lever.co/palantir
    https://jobs.ashbyhq.com/notion
    https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite
    ```
-3. Tick the other sources you want, then press **Find jobs** (or **F5**). Sources are searched in parallel (a search of every built-in employer takes about a minute and a half), and **Stop** cancels the search. When nothing matches, MedhAI shows how many postings each filter removed (for example "180 were older than 'Posted within'") and what to loosen; **Source report** shows the same breakdown for every search.
+3. Tick the other sources you want, then press **Find jobs** (or **F5**). Sources are searched in parallel (a search stops after about four minutes, because careers sites limit how fast they can be read; employers it didn't reach are searched first next time), and **Stop** cancels the search. When nothing matches, MedhAI shows how many postings each filter removed (for example "180 were older than 'Posted within'") and what to loosen; **Source report** shows the same breakdown for every search.
 4. **Review the results.** They are ranked by **skill match**, which compares the technical skills named in the job description with those on your selected resume. This is local keyword matching, not AI and not an ATS score, and jobs naming fewer than 3 recognized skills aren't scored. In the first column, `●` marks a job that is new since your last search and `✓` marks one you've already applied to (detected from History). Click a column heading to sort, or type in **Filter** to narrow the list.
 5. **Act on the jobs.** Select one or more jobs (Ctrl+A selects all), then use **Send selected to Applications**:
    - **Auto by job type** sends contract and C2C jobs to the Contract panel and the rest to Full-time.
@@ -345,9 +346,10 @@ medhai/
 │   ├── emailer.py          # Email formatting and pooled SMTP sending
 │   ├── history.py          # Local CSV application history
 │   ├── textutil.py         # Shared text helpers
+│   ├── files.py            # Saves files without leaving half-written ones
 │   ├── discovery/          # Job Discovery (no UI code)
-│   │   ├── companies.py    #   Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Recruitee, Workday
-│   │   ├── directory.py    #   Built-in list of 270+ employers with public careers feeds
+│   │   ├── companies.py    #   Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Recruitee, Workday, Oracle Cloud, Amazon
+│   │   ├── directory.py    #   Built-in list of 340+ careers sites with public careers feeds
 │   │   ├── boards.py       #   HN Who is hiring, We Work Remotely, Remotive, Remote OK, Himalayas, Jobicy, …
 │   │   ├── search_apis.py  #   Jooble, Google Jobs (SerpApi), JSearch, Adzuna, USAJobs
 │   │   ├── inbox.py        #   Recruiter JD emails over read-only IMAP
@@ -365,6 +367,7 @@ medhai/
 │       ├── settings.py     #   AI & Settings page
 │       ├── history.py      #   History & Follow-ups page
 │       └── discovery.py    #   Job Discovery page
+├── tests/                  # Offline tests (standard library only)
 ├── assets/                 # README screenshots (demo data only)
 ├── requirements.txt        # Python dependencies
 └── README.md               # Documentation
@@ -384,17 +387,17 @@ The hosted AI integrations and every job source use HTTP requests through Python
 - No LinkedIn, Indeed or Dice scraping and no automatic applications. JSearch covers their listings through Google for Jobs.
 - Most job sources don't publish recruiter emails. Inbox scanning and some JSearch listings are the main source of sendable contacts.
 - Job-type detection (contract, C2C, full-time) and skill matching are keyword-based estimates.
-- Workday career sites must be added by URL, and very large Workday or SmartRecruiters boards are capped at 40 matching postings per search to stay polite.
+- Workday and Oracle careers sites that are not built in must be added by URL. Very large boards are read only up to a cap per search, to stay polite.
 - Some provider model IDs in the source are presets and may be deprecated, unavailable, or renamed. Select a supported model for your provider.
 - Resume edit guardrails are heuristic. They cannot guarantee truthfulness, preservation of every document element, or a specific ATS match percentage.
 - Format-preserving resume edits require `.docx`; PDF parsing is primarily for reading.
 - Email sending depends on SMTP server policies and valid credentials.
-- There is no comprehensive automated test suite included in this initial public-ready packaging.
+- The automated tests (`python -m unittest discover -s tests`) cover job filtering, settings, history and email formatting offline. They don't cover live sources, AI providers or the interface.
 
 ## 🛣️ Roadmap
 
 - [ ] Store credentials using the OS keychain instead of plaintext JSON
-- [ ] Add automated tests and CI checks
+- [ ] Run the automated tests in CI
 - [ ] Add a structured before/after resume diff with approval per edit
 - [ ] Validate AI-generated claims against source resume evidence
 - [ ] Improve provider/model compatibility detection

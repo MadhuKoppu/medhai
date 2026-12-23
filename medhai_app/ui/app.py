@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 from medhai_app.config import load_config
 from medhai_app.ui.theme import (
@@ -70,6 +70,21 @@ class MedhAIApp(WorkspaceMixin, SettingsMixin, HistoryMixin, DiscoveryMixin, Lin
         self._refresh_history_table()
         self._update_run_mode_ui()
         _apply_dark_titlebar(self.root)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_close(self) -> None:
+        """Closing the window stops a run half way and used to drop unsaved settings."""
+        if self._is_running and not messagebox.askyesno(
+            "Applications are still running",
+            "MedhAI is still writing or sending applications. Close anyway? The remaining ones won't be sent.",
+        ):
+            return
+        self._cancel_requested = True
+        try:
+            self._sync_config_from_ui()
+        except Exception as exc:
+            print(f"Warning: could not save settings on exit: {exc}")
+        self.root.destroy()
 
     def _build_ui(self) -> None:
         shell = tk.Frame(self.root, bg=PALETTE["bg"])

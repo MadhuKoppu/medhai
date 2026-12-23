@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
 
-def _norm(text: str) -> str:
+def norm_text(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
 
 
@@ -75,8 +75,8 @@ class Job:
     @property
     def dedup_key(self) -> str:
         """The same opening is often listed on several boards; this key groups those copies."""
-        loc = _norm(self.location).split(" ")[0] if self.location else ""
-        return f"{_norm(self.company)}|{_norm(self.title)}|{loc}"
+        loc = norm_text(self.location).split(" ")[0] if self.location else ""
+        return f"{norm_text(self.company)}|{norm_text(self.title)}|{loc}"
 
     def age_days(self, now: datetime | None = None) -> float | None:
         if not self.posted:

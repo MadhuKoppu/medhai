@@ -23,6 +23,7 @@ from medhai_app.discovery.filters import (
 from medhai_app.discovery.http import HttpError, build_url, request_json
 from medhai_app.discovery.links import LINK_AGGREGATOR, LINK_BOARD, LINK_DIRECT, best_link, classify_name
 from medhai_app.discovery.models import Job
+from medhai_app.discovery.skills import skill_part
 from medhai_app.discovery.textclean import (
     html_to_text,
     parse_date,
@@ -35,6 +36,21 @@ ADZUNA_COUNTRIES = ("us", "gb", "ca", "au", "in", "de", "fr", "nl", "sg", "nz", 
 
 def _terms(query: SearchQuery) -> list[str]:
     return (query.keywords or [""])[:MAX_KEYWORD_QUERIES]
+
+
+def _google_terms(query: SearchQuery) -> list[str]:
+    """
+    Google Jobs reads the search as a phrase: "java" alone returns whatever is tagged Java, while
+    "java developer" and "java software engineer" return the real roles. A bare skill is searched
+    as those two; job titles are searched as typed. At most 3 searches, to protect the monthly quota.
+    """
+    out: list[str] = []
+    for term in _terms(query):
+        if term and skill_part(term) == term.strip().lower():
+            out += [f"{term} developer", f"{term} software engineer"]
+        else:
+            out.append(term)
+    return list(dict.fromkeys(out))[:3]
 
 
 _PLACE_NAMES = {"us": "United States", "usa": "United States", "u.s.": "United States", "america": "United States",
@@ -100,7 +116,7 @@ def jsearch(query: SearchQuery, api_key: str, country: str = "us",
     headers = {"x-rapidapi-key": api_key, "x-rapidapi-host": "jsearch.p.rapidapi.com"}
     loc = _first_location(query)
     jobs: dict[str, Job] = {}
-    for term in _terms(query)[:3]:  # free tier quota is small
+    for term in _google_terms(query):  # free tier quota is small
         params = {
             "query": f"{term} in {loc}" if loc else term, "page": 1, "num_pages": 2,
             "date_posted": date_posted, "country": (country or "us").lower(),
@@ -212,7 +228,7 @@ def jooble(query: SearchQuery, api_key: str, country: str = "us", cancel: thread
 
 
 # Each page is 10 jobs and one search from the monthly quota (free plan: 250 a month).
-SERPAPI_PAGES = 3
+SERPAPI_PAGES = 2
 
 
 def serpapi_google_jobs(query: SearchQuery, api_key: str, country: str = "us",
@@ -226,7 +242,7 @@ def serpapi_google_jobs(query: SearchQuery, api_key: str, country: str = "us",
     if query.max_age_days:
         label = next((lab for days, lab in _JSEARCH_DATE if query.max_age_days <= days), None)
         chips = f"date_posted:{label}" if label else None
-    for term in _terms(query)[:3]:  # each page is one search from the monthly quota
+    for term in _google_terms(query):  # each page is one search from the monthly quota
         q = term + (" remote" if query.remote_only and "remote" not in term.lower() else "")
         if query.job_type == JOB_TYPE_CONTRACT:
             q += " contract"

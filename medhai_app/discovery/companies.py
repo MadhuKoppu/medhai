@@ -3,7 +3,7 @@ Company career pages served by public applicant-tracking-system (ATS) APIs.
 
 None of these need an API key: they are the same public feeds the companies' own
 careers pages load. Supported: Greenhouse, Lever, Ashby, SmartRecruiters, Workable,
-Recruitee and Workday.
+Recruitee, Workday, Oracle Cloud (JPMorgan, Goldman Sachs, Amex...) and Amazon.
 """
 
 from __future__ import annotations
@@ -13,9 +13,9 @@ import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from medhai_app.discovery.filters import SearchQuery
+from medhai_app.discovery.filters import SearchQuery, in_us, location_matches, wants_us_only
 from medhai_app.discovery.http import HttpError, build_url, request_json
 from medhai_app.discovery.models import Job
 from medhai_app.discovery.textclean import (
@@ -32,7 +32,11 @@ ATS_LABELS = {
     "workable": "Workable",
     "recruitee": "Recruitee",
     "workday": "Workday",
+    "oracle": "Oracle Cloud",
+    "amazon": "Amazon Jobs",
 }
+# These need a full careers-site address, not just a name.
+_URL_ONLY = ("workday", "oracle")
 # Order used when guessing which ATS a company uses from its name.
 PROBE_ORDER = ("greenhouse", "lever", "ashby", "workable", "smartrecruiters", "recruitee")
 
@@ -44,8 +48,8 @@ MAX_KEYWORD_QUERIES = 5
 class Board:
     ats: str
     slug: str
-    host: str = ""  # Workday only, e.g. nvidia.wd5.myworkdayjobs.com
-    site: str = ""  # Workday only, e.g. NVIDIAExternalCareerSite
+    host: str = ""  # Workday / Oracle, e.g. nvidia.wd5.myworkdayjobs.com
+    site: str = ""  # Workday / Oracle, e.g. NVIDIAExternalCareerSite, CX_1001
     name: str = ""  # display name, when known (built-in directory)
 
     @property
@@ -59,6 +63,8 @@ class Board:
     def to_spec(self) -> str:
         if self.ats == "workday":
             return f"https://{self.host}/{self.site}"
+        if self.ats == "oracle":
+            return f"https://{self.host}/hcmUI/CandidateExperience/en/sites/{self.site}"
         return f"{self.ats}:{self.slug}"
 
 
@@ -75,6 +81,7 @@ _URL_PATTERNS = [
     ("recruitee", re.compile(r"([\w\-]+)\.recruitee\.com", re.I)),
 ]
 _WORKDAY_RE = re.compile(r"([\w\-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([\w\-]+)", re.I)
+_ORACLE_RE = re.compile(r"([\w\-.]+\.oraclecloud\.com)/hcmUI/CandidateExperience/[\w\-]+/sites/([\w\-]+)", re.I)
 
 
 def parse_board_spec(line: str) -> Board | str | None:
@@ -90,12 +97,17 @@ def parse_board_spec(line: str) -> Board | str | None:
     if m:
         tenant, wd, site = m.group(1), m.group(2), m.group(3)
         return Board("workday", tenant.lower(), host=f"{tenant.lower()}.{wd.lower()}.myworkdayjobs.com", site=site)
+    m = _ORACLE_RE.search(text)
+    if m:
+        return Board("oracle", m.group(1).lower(), host=m.group(1).lower(), site=m.group(2))
+    if re.search(r"\bamazon\.jobs\b", text, re.I) or text.lower() == "amazon":
+        return Board("amazon", "amazon", name="Amazon")
     for ats, pat in _URL_PATTERNS:
         m = pat.search(text)
         if m and m.group(1).lower() not in ("www", "apply", "jobs", "careers"):
             return Board(ats, urllib.parse.unquote(m.group(1)))
     m = re.match(r"^\s*([a-z]+)\s*:\s*(\S.*)$", text, re.I)
-    if m and m.group(1).lower() in ATS_LABELS and m.group(1).lower() != "workday":
+    if m and m.group(1).lower() in ATS_LABELS and m.group(1).lower() not in _URL_ONLY:
         return Board(m.group(1).lower(), m.group(2).strip())
     return text  # company name to auto-detect
 
@@ -342,28 +354,97 @@ def _smartrecruiters(board: Board, query: SearchQuery, cancel) -> list[Job]:
     return jobs
 
 
+def _place(query: SearchQuery, places: list[str], country: str = "") -> str:
+    """
+    One readable location for a posting open in several places: the first one the user searched
+    for, plus how many others. The country is added when the place alone doesn't show it is in
+    the US ("Sysco Corporate", "Home Office"), otherwise the location filter would drop it.
+    """
+    places = list(dict.fromkeys(p.strip() for p in places if p and p.strip()))
+    if not places:
+        return country
+    probe = [Job(source="", title="", location=p, remote="remote" in p.lower()) for p in places]
+    best = next((j.location for j in probe if query.locations and location_matches(j, query.locations)), places[0])
+    if re.search(r"united states|^us$|^usa$", country, re.I) and not in_us(best):
+        best = f"{best}, United States"
+    return best + (f" (+{len(places) - 1} other{'s' if len(places) > 2 else ''})" if len(places) > 1 else "")
+
+
+def _us_facet(facets: list) -> dict[str, list[str]]:
+    """Workday's own 'United States' filter, found in the filters the site offers (names differ per site)."""
+    for f in facets or []:
+        values = f.get("values") or []
+        for v in values:
+            if v.get("id") and re.fullmatch(r"united states( of america)?|usa?", (v.get("descriptor") or "").strip(), re.I):
+                return {f["facetParameter"]: [v["id"]]}
+        nested = _us_facet([v for v in values if v.get("values")])
+        if nested:
+            return nested
+    return {}
+
+
+# host/site -> that site's "United States" filter ({} = it has none). The engine points this at the
+# saved store, so each site is asked for its filters once instead of on every search.
+workday_us_facets: dict[str, dict] = {}
+WORKDAY_MAX_ROWS = 120  # per keyword; results come by relevance, so a fresh opening can sit deep
+
+
 def _workday(board: Board, query: SearchQuery, cancel) -> list[Job]:
     api = f"https://{board.host}/wday/cxs/{board.slug}/{board.site}"
     found: dict[str, dict] = {}
+    us_applied = False
+
+    def page_of(term: str, offset: int, facets: dict) -> dict:
+        return request_json(
+            f"{api}/jobs", method="POST",
+            body={"appliedFacets": facets, "limit": 20, "offset": offset, "searchText": term}, cancel=cancel,
+        ) or {}
+
+    us_only = wants_us_only(query.locations)
+    site_key = f"{board.host}/{board.site}"
     for term in _search_terms(query):
-        for offset in range(0, 100, 20):  # Workday serves 20 per page
-            data = request_json(
-                f"{api}/jobs", method="POST",
-                body={"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": term},
-                cancel=cancel,
-            )
+        # Let the site drop other countries: a bank's first 100 hits can all be in India.
+        facets: dict[str, list[str]] = dict(workday_us_facets.get(site_key) or {}) if us_only else {}
+        try:
+            data = page_of(term, 0, facets)
+        except HttpError as exc:
+            if not facets or exc.status not in (400, 422):
+                raise
+            workday_us_facets.pop(site_key, None)  # the site changed its filters: look them up again
+            facets = {}
+            data = page_of(term, 0, facets)
+        if us_only and not facets and site_key not in workday_us_facets and data.get("facets"):
+            facets = _us_facet(data["facets"])
+            if facets or (data.get("total") or 0) > 20:  # a few hits may just not include a US one
+                workday_us_facets[site_key] = facets
+            if facets and len(data.get("jobPostings") or []) < (data.get("total") or 0):
+                data = page_of(term, 0, facets)
+            else:
+                facets = {}  # everything is on this page already
+        us_applied = us_applied or bool(facets)
+        total = data.get("total") or 0  # only the first page reports it
+        offset = 0
+        while True:
             page = data.get("jobPostings") or []
             for p in page:
                 if p.get("externalPath"):
-                    found.setdefault(p["externalPath"], p)
-            if len(page) < 20 or offset + 20 >= (data.get("total") or 0):
+                    found.setdefault(p["externalPath"], {**p, "_us": bool(facets)})
+            offset += 20
+            if len(page) < 20 or offset >= min(total, WORKDAY_MAX_ROWS):
                 break
+            try:
+                data = page_of(term, offset, facets)
+            except HttpError:
+                break  # keep the pages we already have
     # Workday's search covers the whole posting, so "java" finds "Software Engineer" roles that need
     # Java. Check location and date from the listing before downloading each description.
+
     def preview(p) -> Job:
-        loc = p.get("locationsText", "")
+        loc = p.get("locationsText") or ""
+        if p["_us"] and not in_us(loc) and not re.match(r"\d+\s+locations?", loc, re.I):
+            loc = f"{loc}, United States".lstrip(", ")
         return Job(source="", title=p.get("title", ""), company=board.company, location=loc,
-                   remote="remote" in loc.lower(), posted=parse_relative_posted(p.get("postedOn", "")))
+                   remote="remote" in loc.lower(), posted=parse_relative_posted(p.get("postedOn") or ""))
 
     previews = [(p, preview(p)) for p in found.values()]
     wanted = [(p, pv) for p, pv in previews if query.worth_fetching(pv, server_searched=bool(query.keywords))]
@@ -379,16 +460,125 @@ def _workday(board: Board, query: SearchQuery, cancel) -> list[Job]:
         details = list(pool.map(detail, wanted))
     jobs = []
     for p, d in zip(wanted, details, strict=True):
-        loc = d.get("location") or p.get("locationsText", "")
+        country = (d.get("country") or {}).get("descriptor", "") if isinstance(d.get("country"), dict) else ""
+        if us_applied and p["_us"] and not d.get("additionalLocations"):
+            country = "United States"
+        loc = _place(query, [d.get("location") or p.get("locationsText") or "", *(d.get("additionalLocations") or [])], country)
         url = d.get("externalUrl") or f"https://{board.host}/{board.site}{p['externalPath']}"
         jobs.append(Job(
             source="Workday", title=d.get("title") or p.get("title", ""), company=board.company,
-            location=loc, remote="remote" in (loc or "").lower(), employment=d.get("timeType", ""),
-            posted=_older(parse_date(d.get("startDate")), parse_relative_posted(p.get("postedOn", ""))),
+            location=loc, remote="remote" in f"{loc} {d.get('remoteType') or ''}".lower().replace("not remote", ""),
+            employment=d.get("timeType", ""),
+            posted=_older(parse_date(d.get("startDate")), parse_relative_posted(p.get("postedOn") or "")),
             url=url, apply_url=url, description=html_to_text(d.get("jobDescription", "")),
             external_id=f"{board.slug}:{d.get('jobReqId') or p['externalPath']}",
         ))
     return jobs
+
+
+def _listing_cutoff(query: SearchQuery) -> datetime | None:
+    """Newest-first feeds can stop here; one spare day because listings only give a date."""
+    if not query.max_age_days:
+        return None
+    return datetime.now(timezone.utc) - timedelta(days=query.max_age_days + 1)
+
+
+ORACLE_PAGE = 100
+ORACLE_MAX_PAGES = 5
+
+
+def _oracle(board: Board, query: SearchQuery, cancel) -> list[Job]:
+    """Oracle Cloud careers sites (JPMorgan Chase, Goldman Sachs, American Express, BNY...)."""
+    base = f"https://{board.host}/hcmRestApi/resources/latest"
+    cutoff = _listing_cutoff(query)
+    found: dict[str, dict] = {}
+    for term in _search_terms(query):
+        # Commas and semicolons separate the finder's own arguments, so they can't be in the keyword.
+        kw = urllib.parse.quote(re.sub(r"[,;=\"]+", " ", term).strip())
+        for page in range(ORACLE_MAX_PAGES):
+            data = request_json(
+                f"{base}/recruitingCEJobRequisitions?onlyData=true&expand=requisitionList.secondaryLocations"
+                f"&finder=findReqs;siteNumber={board.site},limit={ORACLE_PAGE},offset={page * ORACLE_PAGE}"
+                + (f",keyword={kw}" if kw else "") + ",sortBy=POSTING_DATES_DESC",
+                cancel=cancel, timeout=40,
+            )
+            rows = ((data.get("items") or [{}])[0]).get("requisitionList") or []
+            for r in rows:
+                found.setdefault(str(r.get("Id")), r)
+            last = parse_date(rows[-1].get("PostedDate")) if rows else None
+            if len(rows) < ORACLE_PAGE or (cutoff and last and last < cutoff):
+                break
+
+    def places(r) -> list[str]:
+        return [r.get("PrimaryLocation") or "", *(x.get("Name") or "" for x in r.get("secondaryLocations") or [])]
+
+    def preview(r) -> Job:
+        loc = _place(query, places(r), r.get("PrimaryLocationCountry") or "")
+        return Job(source="", title=r.get("Title", ""), company=board.company, location=loc,
+                   remote="remote" in f"{loc} {r.get('WorkplaceType') or ''}".lower(), posted=parse_date(r.get("PostedDate")))
+
+    previews = [(r, preview(r)) for r in found.values()]
+    wanted = [r for r, _pv in _best_first(
+        [(r, pv) for r, pv in previews if query.worth_fetching(pv, server_searched=bool(query.keywords))], query)]
+
+    def detail(r):
+        try:
+            data = request_json(
+                f"{base}/recruitingCEJobRequisitionDetails?expand=all&onlyData=true"
+                f"&finder=ById;Id=%22{r.get('Id')}%22,siteNumber={board.site}", cancel=cancel)
+            return (data.get("items") or [{}])[0]
+        except HttpError:
+            return {}
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        details = list(pool.map(detail, wanted))
+    jobs = []
+    for r, d in zip(wanted, details, strict=True):
+        pv = preview(r)
+        url = f"https://{board.host}/hcmUI/CandidateExperience/en/sites/{board.site}/job/{r.get('Id')}"
+        desc = "\n\n".join(html_to_text(d.get(k) or "") for k in (
+            "ExternalDescriptionStr", "ExternalResponsibilitiesStr", "ExternalQualificationsStr",
+            "OrganizationDescriptionStr", "CorporateDescriptionStr") if d.get(k))
+        jobs.append(Job(
+            source="Oracle Cloud", title=pv.title, company=board.company, location=pv.location, remote=pv.remote,
+            employment=d.get("JobSchedule") or r.get("JobSchedule") or "", posted=pv.posted, url=url, apply_url=url,
+            description=desc or r.get("ShortDescriptionStr") or "", external_id=f"{board.slug}:{r.get('Id')}",
+        ))
+    return jobs
+
+
+def _amazon(board: Board, query: SearchQuery, cancel) -> list[Job]:
+    """amazon.jobs: the listing already includes the full description."""
+    cutoff = _listing_cutoff(query)
+    jobs: dict[str, Job] = {}
+    for term in _search_terms(query):
+        for offset in range(0, 500, 100):
+            data = request_json(build_url("https://www.amazon.jobs/en/search.json", {
+                "base_query": term, "country": "USA" if wants_us_only(query.locations) else None,
+                "result_limit": 100, "offset": offset, "sort": "recent"}), cancel=cancel, timeout=40)
+            rows = data.get("jobs") or []
+            posted = None
+            for j in rows:
+                try:
+                    posted = datetime.strptime(j.get("posted_date") or "", "%B %d, %Y").replace(tzinfo=timezone.utc)
+                except ValueError:
+                    posted = None
+                loc = j.get("normalized_location") or j.get("location") or ""
+                if _skip(query, j.get("title", ""), loc, "virtual" in loc.lower(), posted):
+                    continue
+                url = f"https://www.amazon.jobs{j.get('job_path', '')}"
+                quals = "\n\n".join(f"{name}:\n{html_to_text(j[k])}" for name, k in (
+                    ("Basic qualifications", "basic_qualifications"), ("Preferred qualifications", "preferred_qualifications"))
+                    if j.get(k))
+                jobs.setdefault(str(j.get("id_icims") or j.get("id")), Job(
+                    source="Amazon Jobs", title=j.get("title", ""), company=board.company, location=loc,
+                    remote="virtual" in loc.lower(), employment=j.get("job_schedule_type") or "", posted=posted,
+                    url=url, apply_url=url, description=f"{html_to_text(j.get('description') or '')}\n\n{quals}".strip(),
+                    external_id=f"amazon:{j.get('id_icims') or j.get('id')}",
+                ))
+            if len(rows) < 100 or (cutoff and posted and posted < cutoff):
+                break
+    return list(jobs.values())
 
 
 FETCHERS = {
@@ -399,6 +589,8 @@ FETCHERS = {
     "workable": _workable,
     "recruitee": _recruitee,
     "workday": _workday,
+    "oracle": _oracle,
+    "amazon": _amazon,
 }
 
 

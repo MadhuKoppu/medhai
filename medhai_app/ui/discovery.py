@@ -18,11 +18,14 @@ from medhai_app.discovery.directory import DIRECTORY, directory_summary
 from medhai_app.discovery.engine import (
     BOARD_SOURCES,
     DIRECTORY_GROUP,
+    NOT_REACHED,
     REJECT_LABELS,
     SOURCE_COMPANIES,
     SOURCE_DIRECTORY,
     SOURCE_INBOX,
     SourceSettings,
+    carry_over,
+    refresh_saved,
     run_discovery,
 )
 from medhai_app.discovery.eligibility import (
@@ -86,13 +89,14 @@ class DiscoveryMixin:
     def _build_discovery_tab(self, parent: ttk.Frame) -> None:
         self._disc_store = DiscoveryStore()
         self._disc_jobs: list[Job] = list(self._disc_store.results)
+        refresh_saved(self._disc_jobs)
         self._disc_by_iid: dict[str, Job] = {}
         self._disc_cancel: threading.Event | None = None
         self._disc_running = False
         self._disc_reports: list = []
         self._disc_sort = ("best", True)
 
-        self.disc_status_var = tk.StringVar(value=self._disc_idle_status())
+        self.disc_status_var = tk.StringVar(value="")
         actions = self._page_header(parent, "Job Discovery", subtitle_var=self.disc_status_var)
         self.disc_report_btn = ttk.Button(actions, text="Source report", style="Ghost.TButton",
                                           command=self._disc_show_report, state=tk.DISABLED)
@@ -133,6 +137,7 @@ class DiscoveryMixin:
         self._disc_build_details(right)
 
         self._disc_render()
+        self.disc_status_var.set(self._disc_idle_status())  # needs the filters built above
         self._disc_backfill_saved()
 
     def _disc_backfill_saved(self) -> None:
@@ -385,14 +390,17 @@ class DiscoveryMixin:
                                 True, "Re-listing sites that put a sign-up wall or 'create a profile' form in front of\n"
                                 "the posting and then email you more listings. A job is only hidden when it has\n"
                                 "no better link (company site or a real board) and no recruiter email."),
+            "off_target": check(8, "Skip jobs that only mention my keyword", "discovery_skip_off_target", True,
+                                "The keyword isn't in the title and most skills the JD asks for aren't on your\n"
+                                "resume (under 45% match), e.g. a C++ role that lists Java as a plus."),
         }
         lbl = ttk.Label(b, text="Block list", style="Field.TLabel")
-        lbl.grid(row=8, column=0, sticky="w", pady=(S(10), S(3)))
+        lbl.grid(row=9, column=0, sticky="w", pady=(S(10), S(3)))
         Tooltip(lbl, "One per line or comma-separated: a company name ('Acme Staffing'), an email domain\n"
                      "('spamvendor.com') or a website. Matching jobs never show up. 'Block' in the\n"
                      "job details adds to this list.")
         box = ModernText(b, height=3, mono=True)
-        box.grid(row=9, column=0, sticky="ew")
+        box.grid(row=10, column=0, sticky="ew")
         self.disc_blocked_text = box.text
         self.disc_blocked_text.insert("1.0", cfg.get("discovery_blocked", ""))
         self.disc_blocked_text.bind("<KeyRelease>", lambda _e: self._disc_schedule_render())
@@ -448,12 +456,13 @@ class DiscoveryMixin:
                    command=lambda: self._disc_text_dialog("Built-in employers", directory_summary())).grid(
             row=0, column=1, sticky="e")
         ttk.Label(
-            b, text="Banks, insurers, healthcare, defense, retail and tech companies (Capital One, Wells Fargo, "
-                    "Bank of America, NVIDIA, Salesforce, Stripe…) read from their public careers feeds.",
+            b, text="Banks, insurers, healthcare, defense, retail and tech companies (JPMorgan Chase, Capital One, "
+                    "Citi, Walmart, Amazon, Visa, Stripe…) read from their public careers feeds.",
             style="FieldHint.TLabel", wraplength=S(300), justify=tk.LEFT,
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(S(6), 0))
-        Tooltip(dir_cb, "Workday, Greenhouse, Lever, Ashby and SmartRecruiters careers sites.\n"
-                        "A full search of every employer takes about a minute and a half.")
+        Tooltip(dir_cb, "Workday, Oracle Cloud, Amazon, Greenhouse, Lever, Ashby and SmartRecruiters careers sites.\n"
+                        "A search stops after about 4 minutes, because careers sites limit how fast they\n"
+                        "can be read. Employers it did not reach go first next time.")
 
         # --- Company career pages
         card = make_card(page, "Your companies", "Add any employer's careers page.")
@@ -468,7 +477,7 @@ class DiscoveryMixin:
         self.disc_companies_text.insert("1.0", cfg.get("discovery_companies", ""))
         ttk.Label(
             b, text="One per line: a company name (auto-detected) or its careers-page URL. "
-                    "Workday sites need the URL.",
+                    "Workday and Oracle sites need the URL, unless built in.",
             style="FieldHint.TLabel", wraplength=S(300), justify=tk.LEFT,
         ).grid(row=2, column=0, sticky="w")
         btns = ttk.Frame(b)
@@ -481,7 +490,7 @@ class DiscoveryMixin:
         Tooltip(check_btn, "Find which careers system each company uses and confirm it has a public feed.")
         Tooltip(
             companies_cb,
-            "Supported: Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Recruitee, Workday.\n"
+            "Supported: Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Recruitee, Workday, Oracle Cloud.\n"
             "Examples:  Stripe   |   https://jobs.lever.co/palantir   |\n"
             "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite",
         )
@@ -501,11 +510,11 @@ class DiscoveryMixin:
         b.columnconfigure(1, weight=1)
         self._disc_key_labels: dict[str, ttk.Label] = {}
         key_sources = (
-            ("jooble", "Jooble", "Thousands of US job sites and staffing agencies, including C2C contracts.\n"
-                                 "Descriptions are snippets; open the posting for the full JD."),
+            ("jooble", "Jooble", "Staffing agencies and re-listed jobs. Every link goes through a sign-up site, so it is\n"
+                                 "skipped while 'Skip sign-up / lead-gen sites' is on."),
             ("serpapi", "Google Jobs (SerpApi)", "Google's job search: LinkedIn, Indeed, ZipRecruiter, Dice and company sites."),
             ("jsearch", "JSearch (Google for Jobs)", "Includes LinkedIn, Indeed, Glassdoor and company-site listings."),
-            ("adzuna", "Adzuna", "Aggregates many job sites. Descriptions are short snippets."),
+            ("adzuna", "Adzuna", "Re-lists other job sites with short snippets. Skipped while 'Skip sign-up / lead-gen sites' is on."),
             ("usajobs", "USAJobs", "US federal government jobs."),
         )
         for i, (sid, label, tip) in enumerate(key_sources):
@@ -668,7 +677,10 @@ class DiscoveryMixin:
         if last:
             try:
                 when = datetime.fromisoformat(last).astimezone().strftime("%b %d, %H:%M")
-                return f"Last search {when} · {len(self._disc_jobs)} jobs saved"
+                saved = len(self._disc_jobs)
+                if saved and not self._disc_base_jobs():
+                    return f"Last search {when} · all {saved} saved jobs are now hidden (too old or filtered out): search again"
+                return f"Last search {when} · {saved} jobs saved"
             except ValueError:
                 pass
         return "Find openings on company career pages, job boards, search APIs and your inbox."
@@ -790,6 +802,7 @@ class DiscoveryMixin:
             skip_no_company=cfg["discovery_skip_no_company"],
             skip_free_email=cfg["discovery_skip_free_email"],
             skip_aggregator=cfg.get("discovery_skip_aggregator", True),
+            skip_off_target=cfg.get("discovery_skip_off_target", True),
             blocked=split_terms(cfg["discovery_blocked"]),
             skip_domains=self._disc_contacted_domains() if cfg["discovery_skip_contacted"] else frozenset(),
         )
@@ -910,7 +923,7 @@ class DiscoveryMixin:
                 err = None
             except Exception as exc:
                 result, err = None, exc
-            self.root.after(0, lambda: self._disc_finish(result, err, time.perf_counter() - started))
+            self.root.after(0, lambda: self._disc_finish(result, err, time.perf_counter() - started, query))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -920,7 +933,7 @@ class DiscoveryMixin:
             self.disc_status_var.set("Stopping after the current requests…")
             self.disc_stop_btn.configure(state=tk.DISABLED)
 
-    def _disc_finish(self, result, err, seconds: float) -> None:
+    def _disc_finish(self, result, err, seconds: float, query: SearchQuery) -> None:
         self._disc_running = False
         self.disc_progress.stop()
         self.disc_progress.configure(mode="determinate", value=0)
@@ -935,9 +948,10 @@ class DiscoveryMixin:
             return
 
         store = self._disc_store
-        self._disc_jobs = result.jobs
+        older = carry_over(self._disc_jobs, result.jobs, query) if query.only_new else []
+        self._disc_jobs = result.jobs + older
         self._disc_reports = result.reports
-        store.results = result.jobs
+        store.results = self._disc_jobs
         store.mark_seen(result.jobs)
         store.last_run = datetime.now(timezone.utc).isoformat()
         threading.Thread(target=store.save, daemon=True).start()
@@ -946,12 +960,16 @@ class DiscoveryMixin:
         failed = [r for r in result.reports if r.error and r.error != "Stopped"]
         new = sum(1 for j in result.jobs if j.is_new)
         with_email = sum(1 for j in result.jobs if j.contact)
-        sources_ok = len(result.reports) - len(failed)
-        status = (f"{len(result.jobs)} jobs" + ("" if self.config.get("discovery_only_new") else f" · {new} new")
+        waiting = sum(1 for r in result.reports if r.note == NOT_REACHED)
+        sources_ok = sum(1 for r in result.reports if not r.error and not r.note)
+        status = (f"{len(result.jobs)} jobs" + (" new" if query.only_new else f" · {new} new")
+                  + (f" · {len(older)} still open from earlier" if older else "")
                   + f" · {with_email} to email · {len(result.jobs) - with_email} to apply on site · "
                   f"{sources_ok} source(s) searched in {seconds:.0f}s")
         if failed:
             status += f" · {len(failed)} issue(s), see Source report"
+        if waiting:
+            status += f" · {waiting} employer(s) left for the next search"
         if result.cancelled:
             status = "Stopped early · " + status
         self.disc_status_var.set(status)
@@ -1338,9 +1356,9 @@ class DiscoveryMixin:
         if skipped:
             msg += f"\n{skipped} already in the Applications page, skipped."
         if no_email and total:
-            msg += (f"\n\n{no_email} of the selected jobs have no recruiter email. MedhAI will still tailor your "
-                    "resume for them, but can't send an email: add a line like 'Contact: name@company.com' "
-                    "to those JDs, or apply through the posting link.")
+            msg += (f"\n\n{no_email} of the selected jobs have no recruiter email: apply through the posting link. "
+                    "MedhAI writes LinkedIn messages for those instead of an email. To email one, add a line "
+                    "like 'Contact: name@company.com' to its JD.")
         self._log(f"🔎 Job Discovery: {msg.splitlines()[0]}")
         if total:
             self._select_page(0)
@@ -1402,14 +1420,20 @@ class DiscoveryMixin:
         for r in sorted(others, key=lambda r: (not r.error, r.label.lower())):
             if r.error:
                 lines.append(f"✗  {r.label}\n     {r.error}")
+            elif r.note:
+                lines.append(f"–  {r.label}\n     {r.note}")
             else:
                 lines.append(f"✓  {r.label}: {r.kept} kept of {r.fetched} postings in {r.seconds:.1f}s")
         if grouped:
-            ok = [r for r in grouped if not r.error]
+            ok = [r for r in grouped if not r.error and not r.note]
             lines.append(f"✓  {DIRECTORY_GROUP}: {len(ok)} of {len(grouped)} employers searched, "
                          f"{sum(r.kept for r in ok):,} kept of {sum(r.fetched for r in ok):,} postings")
             for r in sorted((r for r in grouped if r.error), key=lambda r: r.label.lower()):
                 lines.append(f"     ✗ {r.label}: {r.error}")
+            waiting = sorted((r.label.rsplit(" (", 1)[0] for r in grouped if r.note), key=str.lower)
+            if waiting:
+                lines.append(f"     – {len(waiting)} not reached in the time for one search; they go first next time: "
+                             + ", ".join(waiting))
             top = sorted(ok, key=lambda r: -r.fetched)[:8]
             if top and top[0].fetched:
                 lines.append("     Most postings: " + ", ".join(f"{r.label} {r.fetched}" for r in top if r.fetched))

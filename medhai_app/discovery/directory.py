@@ -11,6 +11,8 @@ Format: (display name, spec). The spec is `ats:slug`, or a Workday careers URL.
 
 from __future__ import annotations
 
+import re
+
 from medhai_app.discovery.companies import Board, parse_board_spec
 
 _GREENHOUSE = """
@@ -24,7 +26,7 @@ Sumo Logic=sumologic; Cockroach Labs=cockroachlabs; Fivetran=fivetran; Mixpanel=
 LaunchDarkly=launchdarkly; Vercel=vercel; Netlify=netlify; Grafana Labs=grafanalabs; Harness=harnessinc;
 JFrog=jfrog; Tanium=tanium; Axon=axon; Anduril=andurilindustries; SpaceX=spacex; Relativity=relativity;
 Nuro=nuro; Waymo=waymo; Lucid Motors=lucidmotors; DoorDash=doordashusa; Block=block; Carvana=carvana; Yext=yext;
-Appian=appian; Blend=blend; Calendly=calendly; Carta=carta; Checkr=checkr; Cribl=cribl; Dataiku=dataiku;
+Appian=appian; Blend=blend; Calendly=calendly; Carta=carta; Checkr=checkr; Dataiku=dataiku;
 Doximity=doximity; Duolingo=duolingo; Epic Games=epicgames; Esri=esri; Fastly=fastly; Honeycomb=honeycomb;
 IMC Trading=imc; Intercom=intercom; Jane Street=janestreet; Justworks=justworks; Klaviyo=klaviyo; Lattice=lattice;
 Mercury=mercury; Monzo=monzo; Nextdoor=nextdoor; Oscar Health=oscar; PathAI=pathai; Qualtrics=qualtrics;
@@ -91,8 +93,41 @@ Thomson Reuters=thomsonreuters wd5 External_Career_Site; RELX=relx wd3 RELX; Gar
 CDK Global=cdk wd1 CDK; Broadridge=broadridge wd5 Careers; SS&C Technologies=ssctech wd1 SSCTechnologies;
 CME Group=cmegroup wd1 cme_careers; Cboe=cboe wd1 External_Career_CBOE; RBC=rbc wd3 RBCGLOBAL1;
 BMO=bmo wd3 External; Deutsche Bank=db wd3 DBWebSite; Santander=santander wd3 SantanderCareers;
-Wells Fargo=wf wd1 WellsFargoJobs; Unisys=unisys wd5 External
+Wells Fargo=wf wd1 WellsFargoJobs; Unisys=unisys wd5 External; Walmart=walmart wd504 WalmartExternal;
+Comcast=comcast wd115 Comcast_Careers; Visa=visa wd5 Visa; Fannie Mae=fanniemae wd1 FannieMaeCareers;
+Freddie Mac=freddiemac wd5 External; Toyota=toyota wd503 TMNA; Empower=empower wd12 empower;
+American Family Insurance=amfam wd1 Careers; Kemper=kemper wd5 Kemper_Careers;
+The Hartford=thehartford wd5 Careers_External; Synechron=synechron wd1 SynechronCareers;
+Guidehouse=guidehouse wd1 External; Genpact=genpact wd108 External_Careers; Eli Lilly=lilly wd115 LLY;
+Highmark Health=highmarkhealth wd1 highmark; Sysco=sysco wd5 syscocareers; Equinix=equinix wd1 External;
+Kohl's=kohls wd504 kohlscareers; Nordstrom=nordstrom wd501 nordstrom_careers; McKesson=mckesson wd3 External_Careers;
+Vanguard=vanguard wd5 vanguard_external; Cox=cox wd1 Cox_External_Career_Site_1; Gap Inc.=gapinc wd1 GAPINC;
+AIG=aig wd1 aig; TIAA=tiaa wd1 Search; Ameriprise=ameriprise wd5 Ameriprise; Regions Bank=regions wd5 Regions_Careers;
+KeyBank=keybank wd5 External_Career_Site; Huntington Bank=huntington wd12 HNBcareers; M&T Bank=mtb wd5 MTB;
+FIS=fis wd5 SearchJobs; TransUnion=transunion wd5 TransUnion; Expedia=expedia wd108 search;
+Chewy=chewy wd5 External; GDIT=gdit wd5 External_Career_Site; Johnson & Johnson=jj wd5 JJ;
+Amgen=amgen wd1 Careers; Labcorp=labcorp wd1 External; HCSC=hcsc wd1 HCSC_External;
+DXC Technology=dxctechnology wd1 DXCJobs; NCR=ncr wd1 ext_us; Guidewire=guidewire wd5 external; Zoom=zoom wd5 Zoom;
+GE HealthCare=gehc wd5 GEHC_ExternalSite; GE Aerospace=geaerospace wd5 GE_ExternalSite;
+Stryker=stryker wd1 StrykerCareers; athenahealth=athenahealth wd1 External; Crowe=crowe wd12 External_Careers;
+PwC=pwc wd3 Global_Experienced_Careers; Genesys=genesys wd1 Genesys; Sabre=sabre wd1 SabreJobs;
+FactSet=factset wd108 FactSetCareers; Raymond James=raymondjames wd1 RaymondJamesCareers;
+T. Rowe Price=troweprice wd5 TRowePrice; Invesco=invesco wd1 IVZ; Northern Trust=ntrs wd1 northerntrust;
+TD Bank=td wd3 TD_Bank_Careers; Barclays=barclays wd3 External_Career_Site_Barclays; MUFG=mufgub wd3 MUFG-Careers;
+CSAA Insurance=aaaie wd1 CSAACareers; EverCommerce=evercommerce wd1 EverCommerce_Careers
 """
+
+# name = host site
+_ORACLE = """
+JPMorgan Chase=jpmc.fa.oraclecloud.com CX_1001; Goldman Sachs=hdpc.fa.us2.oraclecloud.com LateralHiring;
+American Express=egug.fa.us2.oraclecloud.com CX_1; BNY=eofe.fa.us2.oraclecloud.com CX_1001;
+Oracle=eeho.fa.us2.oraclecloud.com CX_45001; DTCC=ebxr.fa.us2.oraclecloud.com CX_1;
+Ford=efds.fa.em5.oraclecloud.com CX_1; Honeywell=ibqbjb.fa.ocs.oraclecloud.com CX_1;
+Hexaware=fa-etqo-saasfaprod1.fa.ocs.oraclecloud.com CX_1; Chubb=fa-ewgu-saasfaprod1.fa.ocs.oraclecloud.com CX_1;
+Nokia=fa-evmr-saasfaprod1.fa.ocs.oraclecloud.com CX_1
+"""
+
+_AMAZON = "Amazon=amazon"
 
 
 def _parse(block: str, ats: str) -> list[tuple[str, str]]:
@@ -104,6 +139,9 @@ def _parse(block: str, ats: str) -> list[tuple[str, str]]:
         if ats == "workday":
             tenant, wd, site = value.split()
             out.append((name, f"https://{tenant}.{wd}.myworkdayjobs.com/{site}"))
+        elif ats == "oracle":
+            host, site = value.split()
+            out.append((name, f"https://{host}/hcmUI/CandidateExperience/en/sites/{site}"))
         else:
             out.append((name, f"{ats}:{value}"))
     return out
@@ -115,6 +153,8 @@ DIRECTORY: list[tuple[str, str]] = (
     + _parse(_ASHBY, "ashby")
     + _parse(_SMARTRECRUITERS, "smartrecruiters")
     + _parse(_WORKDAY, "workday")
+    + _parse(_ORACLE, "oracle")
+    + _parse(_AMAZON, "amazon")
 )
 
 
@@ -128,6 +168,12 @@ def directory_boards() -> list[Board]:
     return boards
 
 
+def directory_board(name: str) -> Board | None:
+    """A built-in employer by display name, so typing 'Capital One' works although it uses Workday."""
+    key = re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+    return next((b for b in directory_boards() if re.sub(r"[^a-z0-9]+", "", b.name.lower()) == key), None) if key else None
+
+
 def directory_summary() -> str:
     """Human-readable list, grouped by careers system, for the 'View list' dialog."""
     groups: dict[str, list[str]] = {}
@@ -135,8 +181,9 @@ def directory_summary() -> str:
         groups.setdefault(b.ats, []).append(b.name)
     lines = [f"{len(DIRECTORY)} employers with public careers feeds (no key needed).\n"]
     labels = {"workday": "Workday (large enterprises)", "greenhouse": "Greenhouse", "lever": "Lever",
-              "ashby": "Ashby", "smartrecruiters": "SmartRecruiters"}
-    for ats in ("workday", "greenhouse", "ashby", "lever", "smartrecruiters"):
+              "ashby": "Ashby", "smartrecruiters": "SmartRecruiters",
+              "oracle": "Oracle Cloud (large enterprises)", "amazon": "Amazon"}
+    for ats in ("workday", "oracle", "amazon", "greenhouse", "ashby", "lever", "smartrecruiters"):
         names = sorted(groups.get(ats, []), key=str.lower)
         if names:
             lines.append(f"{labels[ats]} ({len(names)}):")

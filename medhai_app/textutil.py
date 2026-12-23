@@ -43,6 +43,25 @@ def extract_emails_regex(text: str, sender_email: str = "") -> list[str]:
     return unique
 
 
+# Mailboxes in a JD that are not a recruiter: a resume must never be sent to them.
+_NON_CONTACT = re.compile(
+    r"^(no-?reply|do-?not-?reply|privacy|gdpr|accommodat|accessib|unsubscribe|abuse|webmaster|postmaster)|"
+    r"^(legal|security|support|help|helpdesk|press|media|investors?|investor-?relations|compliance|eeo|ada)"
+    r"([._+\-].*)?@|@(.*\.)?(example\.(com|org)|sentry\.io|wixpress\.com)$",
+    re.IGNORECASE,
+)
+
+
+def is_recruiter_address(addr: str) -> bool:
+    return bool(addr) and not _NON_CONTACT.search(addr.strip())
+
+
+def recruiter_emails(text: str, own_addresses=()) -> list[str]:
+    """Addresses in a JD you can send a resume to: not your own, and not accommodation / no-reply mailboxes."""
+    own = {str(a).strip().lower() for a in own_addresses if a}
+    return [e for e in extract_emails_regex(text) if e.lower() not in own and is_recruiter_address(e)]
+
+
 def split_batch_jds(raw_text: str) -> list[str]:
     """Split a text box into multiple JDs if separated by `===`."""
     text = raw_text.strip()
